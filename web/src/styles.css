@@ -47,15 +47,12 @@ body {
   min-width: 0;
 }
 
-.brand-mark {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 42px;
-  height: 42px;
-  border-radius: var(--openui-radius-m, 8px);
-  background: linear-gradient(145deg, oklch(0.62 0.19 255), oklch(0.58 0.2 300));
-  color: #fff;
+.brand-logo {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  display: block;
+  flex-shrink: 0;
   box-shadow: 0 8px 22px -12px oklch(0.6 0.2 265 / 0.9);
 }
 

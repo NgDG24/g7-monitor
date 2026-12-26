@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.png" alt="g7-monitor logo" width="112" />
+
 # g7-monitor
 
 **Self-hosted telemetry for a small Linux home server — wall power, thermals, disks, network and the electricity bill, in one ~5.5 MB Rust binary.**

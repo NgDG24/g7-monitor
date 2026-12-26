@@ -9,7 +9,7 @@ import {
   TabsTrigger,
   Tag,
 } from "@openuidev/react-ui";
-import { Activity, Cpu, Gauge, KeyRound, RefreshCw, Server, Zap } from "lucide-react";
+import { Activity, Cpu, Gauge, KeyRound, RefreshCw, Zap } from "lucide-react";
 import { ApiError, fmtClock, getStats, readToken, runAction, writeToken, type Stats } from "./api";
 import { isTypingTarget } from "./widgets";
 import Overview from "./Overview";
@@ -132,9 +132,7 @@ export default function App() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">
-            <Server size={22} />
-          </div>
+          <img src="./logo.png" alt="g7-monitor" className="brand-logo" />
           <div>
             <h1>{stats?.host ?? "Home Lab Monitor"}</h1>
             <p>g7-monitor · power, thermal &amp; service telemetry</p>
