@@ -12,9 +12,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-NgDG24%2Fg7--monitor-181717?logo=github&logoColor=white)](https://github.com/NgDG24/g7-monitor)
 
-[Features](#why-g7-monitor) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Configuration](#configuration-reference) · [Keybindings](#keyboard--mouse-reference) · [API](#rest-api-reference) · [Security](#security-model) · [Contributing](#development--testing)
+[Features](#why-g7-monitor) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Configuration](#configuration-reference) · [Keybindings](#keyboard--mouse-reference) · [API](#rest-api-reference) · [Security](#security-model) · [Contributing](#development--testing)
 
 </div>
+
+![g7-monitor Overview Dashboard](docs/screenshots/web-overview.png)
 
 ---
 
@@ -30,6 +32,18 @@ It began as a monitor for one laptop-turned-NAS. Nothing in the source is tied t
 - **Built-in Vietnam EVN billing.** 6-tier progressive or single marginal tier with VAT, a fixed-rate mode, and a CSV export of daily kWh and cost — no spreadsheet required.
 - **Three front ends, one API.** A 4-tab OpenUI web SPA served by the monitor itself, a 4-tab mouse-enabled `ratatui` TUI for SSH sessions, and a 1-second `g7-stats` shell CLI for cron and scripts.
 
+## Screenshots
+
+| **Hardware & SMART (Standby-Safe)** | **Energy & EVN Billing** |
+| :---: | :---: |
+| ![Hardware & SMART](docs/screenshots/web-hardware.png) | ![Energy & EVN Billing](docs/screenshots/web-energy.png) |
+
+| **Processes & Service Controls** | **Interactive Terminal TUI (`g7-tui`)** |
+| :---: | :---: |
+| ![Processes & Services](docs/screenshots/web-processes.png) | ![Interactive Terminal TUI](docs/screenshots/tui-overview.png) |
+
+> All screenshots above are captured against simulated telemetry data (`homelab-nas`, RFC 6598/1918 documentation IPs).
+
 ## Interface comparison
 
 | | **Web Dashboard** (OpenUI) | **Terminal TUI** (`g7-tui`) | **Quick CLI** (`g7-stats`) |
@@ -42,6 +56,13 @@ It began as a monitor for one laptop-turned-NAS. Nothing in the source is tied t
 | Served by | `g7-monitor` itself (same origin) | remote API over HTTP | remote API over HTTP |
 
 ### TUI preview
+
+Rendered at 120x34 with full 256-colour support:
+
+![Interactive Terminal TUI](docs/screenshots/tui-overview.png)
+
+<details>
+<summary><b>Plain-text ASCII fallback</b> (what it degrades to over a monochrome SSH pipe)</summary>
 
 ```text
 ┌ g7-monitor  homelab-nas · 100.64.0.10 · up 12d 04h ──────────────── 14:32:07 ┐
@@ -60,6 +81,8 @@ It began as a monitor for one laptop-turned-NAS. Nothing in the source is tied t
 │ 1-4/Tab tabs | p pause | r refresh | ? Help | q quit                          │
 └───────────────────────────────────────────────────────────────────────────────┘
 ```
+
+</details>
 
 ## Architecture
 
