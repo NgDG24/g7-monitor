@@ -1,0 +1,81 @@
+# g7-monitor configuration - example.
+#
+# Copy to /etc/g7-monitor/config.toml and edit. Every key is optional: anything
+# left out falls back to auto-detection or to the built-in default. Every key
+# also has a `G7_*` environment-variable equivalent which wins over this file.
+#
+# Keys are matched as `key` first, then `section.key`, so both the flat layout
+# below and `[server] bind = "..."` style sections are accepted.
+
+# ---------------------------------------------------------------- server
+# HTTP listen address. Defaults to loopback so a fresh install is never exposed
+# by accident. To reach the dashboard from another device, pick ONE of:
+#
+#   1. Local only (default):        bind = "127.0.0.1:8080"
+#      Reach it through an SSH tunnel, a reverse proxy that terminates TLS, or
+#      `tailscale serve`.
+#
+#   2. Tailscale only:              bind = "100.x.y.z:8080"
+#      Bind the machine's own tailnet IP (see `tailscale ip -4`) so only the
+#      tailnet can connect. No UFW rule and no token strictly needed.
+#
+#   3. LAN / all interfaces:        bind = "0.0.0.0:8080"
+#      Anyone who can route to the box can read and drive the API. Only do this
+#      together with a firewall rule limited to your LAN and a shared token:
+#        sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
+#        sudo ufw enable
+#        Environment=G7_API_TOKEN=<long random string>   # in the systemd unit
+#      With G7_API_TOKEN set, POST /api/action, POST /api/settings and
+#      GET /api/logs require `Authorization: Bearer <token>` (or
+#      `X-API-Token: <token>`) and return 401 without it.
+bind = "127.0.0.1:8080"           # G7_BIND
+
+# Shared secret for the mutating endpoints and the journal reader. Unset (the
+# default) keeps the historical open LAN behaviour; set it whenever the API is
+# reachable from somewhere untrusted. Env form is preferred so the value does
+# not land in a world-readable file:
+# api_token = "change-me-long-random-string"   # G7_API_TOKEN
+
+# Friendly name shown in the dashboard header. Defaults to the kernel hostname.
+# host_label = "home-lab-nas"    # G7_HOST_LABEL
+
+# ---------------------------------------------------------------- paths
+# SQLite database holding the 30-second samples and the daily energy rollup.
+db_path = "/var/lib/g7-monitor/metrics.db"    # G7_DB_PATH
+
+# Directory with the compiled dashboard (index.html + assets/).
+web_dir = "/usr/local/share/g7-monitor/web"   # G7_WEB_DIR
+
+# Mount point of the share backed by the spinning disk. Used for the usage
+# alert and for the "HDD filling up" warning; the disk itself is detected from
+# this mount point, so no device name is needed.
+nas_mount = "/srv/nas/share"                  # G7_NAS_MOUNT
+
+# ---------------------------------------------------------------- disks
+# Force a specific block device. Leave commented out to auto-detect:
+# the disk whose rotational flag is 0 becomes the SSD, the one whose
+# rotational flag is 1 (or that backs nas_mount) becomes the HDD.
+# hdd_device = "/dev/sda"                     # G7_HDD_DEVICE
+# ssd_device = "/dev/sdb"                     # G7_SSD_DEVICE
+
+# ---------------------------------------------------------------- services
+# Units the dashboard may start, stop or restart. Comma separated.
+managed_services = "smbd,hd-idle,cockpit.socket,gnome-remote-desktop.service"
+
+# Units that are only observed; any action against them returns 403.
+# ssh / tailscaled / g7-monitor itself are always protected, whether or not
+# they are listed here.
+monitored_only_services = "ssh.socket,tailscaled"
+
+# Environment-variable form of the two lists above:
+#   G7_MANAGED_SERVICES="smbd,hd-idle"
+#   G7_MONITORED_ONLY_SERVICES="ssh.socket,tailscaled"
+
+# ---------------------------------------------------------------- tariff
+# The electricity price model is stored in the database (table `settings`) and
+# is editable at runtime from the dashboard or with:
+#   curl -X POST -H 'Content-Type: application/json' \
+#        -d '{"pricing_mode":"fixed","fixed_rate_vnd":3200}' \
+#        http://127.0.0.1:8080/api/settings
+# Defaults ship with the Vietnamese EVN 6-tier residential tariff, an 8% VAT
+# rate and an adapter_factor of 1.15 (wall power / RAPL power).

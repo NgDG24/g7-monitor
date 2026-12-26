@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# g7-stats - one-second colored English snapshot of the g7-monitor API.
+#
+# Usage:
+#   g7-stats                  # short colored text report
+#   g7-stats --watch [SEC]    # refresh the report every SEC seconds (default 2)
+#   g7-stats --json           # raw /api/stats payload
+#   g7-stats --history [H]    # bucketed history for the last H hours (default 24)
+#   g7-stats --processes      # top CPU processes
+#   g7-stats --logs [UNIT] [N]  # last N journal lines of an allowlisted unit
+#   g7-stats --settings       # current tariff / adapter settings
+#   g7-stats --csv            # daily kWh + cost history as CSV
+#
+# The API base defaults to $G7_MONITOR_URL, then http://127.0.0.1:8080.
+# When the server runs with G7_API_TOKEN set, export the same token here and it
+# is sent on the endpoints that require it (/api/logs, /api/settings, /api/action).
+set -euo pipefail
+
+BASE="${G7_MONITOR_URL:-http://127.0.0.1:8080}"
+BASE="${BASE%/}"
+TOKEN="${G7_API_TOKEN:-}"
+
+usage() {
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+get() {
+  local path="$1"
+  local -a auth=()
+  if [ -n "$TOKEN" ]; then
+    auth=(-H "Authorization: Bearer $TOKEN")
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 10 "${auth[@]}" "$BASE$path"
+  else
+    if [ -n "$TOKEN" ]; then
+      wget -qO- --timeout=10 --header="Authorization: Bearer $TOKEN" "$BASE$path"
+    else
+      wget -qO- --timeout=10 "$BASE$path"
+    fi
+  fi
+}
+
+# Minimal JSON readers so the script works without jq. The API always emits
+# compact JSON, so a `"key":value` grep is enough.
+# `|| true` keeps a missing key from tripping `set -e` in a pipeline.
+json_str() { grep -o "\"$1\":\"[^\"]*\"" 2>/dev/null | head -1 | cut -d'"' -f4 || true; }
+json_num() { grep -o "\"$1\":-\{0,1\}[0-9][0-9.]*" 2>/dev/null | head -1 | cut -d: -f2 || true; }
+
+# "1.4 MB/s" style, never in bits so rx/tx stay comparable with disk I/O.
+human_rate() {
+  awk -v v="${1:-0}" 'BEGIN {
+    if (v == "" ) { print "n/a"; exit }
+    split("B/s KiB/s MiB/s GiB/s TiB/s", u, " ")
+    i = 1
+    while (v >= 1024 && i < 5) { v /= 1024; i++ }
+    printf (i == 1 ? "%.0f %s" : "%.1f %s"), v, u[i]
+  }'
+}
+
+human_watts() {
+  awk -v v="${1:-}" 'BEGIN { if (v == "") print "n/a"; else printf "%.1f W", v }'
+}
+
+# ---------------------------------------------------------------- colours
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+  B=$'\033[1m'; DIM=$'\033[2m'; R=$'\033[0m'
+  CY=$'\033[36m'; GR=$'\033[32m'; YE=$'\033[33m'; RD=$'\033[31m'; MA=$'\033[35m'
+else
+  B=''; DIM=''; R=''; CY=''; GR=''; YE=''; RD=''; MA=''
+fi
+
+# Colour a percentage: green < 70, yellow < 90, red beyond.
+pct_colour() {
+  awk -v v="${1:-0}" 'BEGIN { if (v >= 90) print "red"; else if (v >= 70) print "yellow"; else print "green" }'
+}
+colour_of() {
+  case "$1" in
+    red) printf '%s' "$RD" ;;
+    yellow) printf '%s' "$YE" ;;
+    *) printf '%s' "$GR" ;;
+  esac
+}
+
+# Disk usage percentage for one disk key ("ssd" / "hdd"), from the disk object.
+disk_field() { # $1 = key, $2 = field
+  printf '%s' "$STATS" | grep -o "\"key\":\"$1\"[^}]*"     | grep -o "\"$2\":[0-9.]*" | head -1 | cut -d: -f2 || true
+}
+
+row() { printf '  %s%-12s%s %s\n' "$DIM" "$1" "$R" "$2"; }
+
+cmd_report() {
+  local stats host addr model wall base_w cpu_t gpu_t
+  local rx tx sread swrite hread hwrite
+  local today_kwh alerts_warn alerts_crit alerts_total
+  local retention sample ssd_pct hdd_pct n_inactive
+
+  stats="$(get /api/stats)" || {
+    printf '%sg7-stats: cannot reach %s/api/stats%s\n' "$RD" "$BASE" "$R" >&2
+    return 1
+  }
+  STATS="$stats"
+
+  host="$(printf '%s' "$stats" | json_str host)"
+  addr="$(printf '%s' "$stats" | json_str addr)"
+  # read the model from the cpu object, not from any disk SMART `model` field
+  model="$(printf '%s' "$stats" | grep -o '"cpu":{[^}]*}' | json_str model || true)"
+  wall="$(printf '%s' "$stats" | json_num wall_w)"
+  base_w="$(printf '%s' "$stats" | json_num platform_base_w)"
+  cpu_t="$(printf '%s' "$stats" | json_num cpu_temp)"
+  gpu_t="$(printf '%s' "$stats" | json_num gpu_temp)"
+  rx="$(printf '%s' "$stats" | json_num rx_bytes_per_sec)"
+  tx="$(printf '%s' "$stats" | json_num tx_bytes_per_sec)"
+  sread="$(printf '%s' "$stats" | json_num ssd_read_bps)"
+  swrite="$(printf '%s' "$stats" | json_num ssd_write_bps)"
+  hread="$(printf '%s' "$stats" | json_num hdd_read_bps)"
+  hwrite="$(printf '%s' "$stats" | json_num hdd_write_bps)"
+  today_kwh="$(printf '%s' "$stats" | json_num today_kwh)"
+  alerts_warn="$(printf '%s' "$stats" | json_num warning)"
+  alerts_crit="$(printf '%s' "$stats" | json_num critical)"
+  alerts_total="$(printf '%s' "$stats" | json_num total)"
+  retention="$(printf '%s' "$stats" | json_num retention_days)"
+  sample="$(printf '%s' "$stats" | json_num sample_interval_sec)"
+  ssd_pct="$(disk_field ssd pct)"
+  hdd_pct="$(disk_field hdd pct)"
+  # grep exits 1 when every service is active; keep that out of `set -e`.
+  n_inactive="$(printf '%s' "$stats" | grep -o '"active":false' | wc -l | tr -d ' ' || true)"
+
+  local ssd_c hdd_c
+  ssd_c="$(colour_of "$(pct_colour "${ssd_pct:-0}")")"
+  hdd_c="$(colour_of "$(pct_colour "${hdd_pct:-0}")")"
+
+  printf '%s g7-monitor %s %s(%s)%s\n' "$B" "$R" "$CY" "$BASE" "$R"
+  row "Host" "$(printf '%s%s%s%s%s' "$B" "${host:-unknown}" "$R" "${addr:+ ($addr)}" "")"
+  row "CPU" "${model:-Unknown CPU}"
+  row "Wall power" "$(printf '%s%s%s' "$GR" "$(human_watts "$wall")" "$R")  ${DIM}platform base $(human_watts "$base_w"), adapter-scaled${R}"
+  row "CPU temp" "${cpu_t:-n/a} °C    ${DIM}GPU${R} ${gpu_t:-n/a} °C"
+  row "Network" "$(printf '%sDOWN%s %s   %sUP%s %s' "$CY" "$R" "$(human_rate "$rx")" "$MA" "$R" "$(human_rate "$tx")")"
+  row "Disk I/O" "$(printf 'SSD %s read / %s write   HDD %s read / %s write' \
+    "$(human_rate "$sread")" "$(human_rate "$swrite")" "$(human_rate "$hread")" "$(human_rate "$hwrite")")"
+  row "Disk use" "$(printf 'SSD %s%s%%%s   HDD %s%s%%%s' "$ssd_c" "${ssd_pct:-n/a}" "$R" "$hdd_c" "${hdd_pct:-n/a}" "$R")"
+  row "Energy today" "$(printf '%s kWh' "${today_kwh:-n/a}")"
+  row "Services" "$(printf '%s of the allowlist inactive' "${n_inactive:-0}")"
+
+  if [ "${alerts_total:-0}" -gt 0 ] 2>/dev/null; then
+    local ac="$YE"
+    if [ "${alerts_crit:-0}" -gt 0 ] 2>/dev/null; then ac="$RD"; fi
+    row "Alerts" "$(printf '%s%s total (%s critical, %s warning)%s' "$ac" "$alerts_total" "$alerts_crit" "$alerts_warn" "$R")"
+  fi
+
+  printf '  %sretention %s d · sample %s s · dashboard %s%s\n' \
+    "$DIM" "${retention:-7}" "${sample:-30}" "$BASE" "$R"
+}
+
+cmd_watch() {
+  local every="${1:-2}"
+  case "$every" in '' | *[!0-9]*) every=2 ;; esac
+  [ "$every" -ge 1 ] || every=1
+  while true; do
+    if command -v clear >/dev/null 2>&1; then clear || true; fi
+    cmd_report || true
+    printf '%s\n' "${DIM}refreshing every ${every}s - Ctrl-C to stop${R}"
+    sleep "$every"
+  done
+}
+
+cmd_history() {
+  local hours="${1:-24}"
+  get "/api/history?hours=$hours" | tr '{' '\n' | sed -n '3,$p' | sed 's/^/  /'
+}
+
+cmd_processes() {
+  get /api/processes | tr '{' '\n' | sed 's/^/  /'
+}
+
+cmd_logs() {
+  local unit="${1:-smbd}" lines="${2:-20}"
+  get "/api/logs?service=$unit&lines=$lines"
+}
+
+STATS=""
+
+case "${1:---report}" in
+  -h | --help | help) usage 0 ;;
+  --json) get /api/stats ;;
+  --watch) shift; cmd_watch "${1:-2}" ;;
+  --history) shift; cmd_history "${1:-24}" ;;
+  --processes) cmd_processes ;;
+  --logs) shift; cmd_logs "${1:-smbd}" "${2:-20}" ;;
+  --settings) get /api/settings ;;
+  --csv) get /api/export.csv ;;
+  --report | "") cmd_report ;;
+  *)
+    echo "g7-stats: unknown option: $1" >&2
+    usage 1
+    ;;
+esac

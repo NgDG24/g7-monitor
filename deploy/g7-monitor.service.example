@@ -1,0 +1,71 @@
+# g7-monitor systemd unit - example.
+#
+# Install:
+#   sudo install -m 0644 deploy/g7-monitor.service.example /etc/systemd/system/g7-monitor.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now g7-monitor
+#
+# The service needs root because it reads RAPL power counters, SMART data from
+# disks and can restart / stop allowlisted systemd units.
+
+[Unit]
+Description=g7-monitor - host telemetry API (power, thermals, disks, network)
+Documentation=file:///usr/local/share/doc/g7-monitor/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Keep this as root unless you also grant the ambient capabilities for RAPL
+# (/sys/class/powercap) and raw disk access to a dedicated user.
+User=root
+# Optional: every value below is also settable in /etc/g7-monitor/config.toml.
+# The env form wins over the file, which is handy for secrets and for overriding
+# a single setting without editing /etc.
+#
+# Listen address. The built-in default is loopback (127.0.0.1:8080), so nothing
+# is reachable until you say so. Pick the line that matches your setup:
+#
+#   loopback only (use an SSH tunnel / reverse proxy / `tailscale serve`):
+# Environment=G7_BIND=127.0.0.1:8080
+#
+#   tailnet only (replace with `tailscale ip -4` of this machine):
+# Environment=G7_BIND=100.101.102.103:8080
+#
+#   LAN / all interfaces (default for a NAS behind UFW):
+Environment=G7_BIND=0.0.0.0:8080
+# 0.0.0.0 exposes the API to every routable network, so combine it with a
+# firewall rule limited to your LAN and (strongly recommended) a shared token:
+#   sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
+#   sudo ufw enable
+#   Environment=G7_API_TOKEN=<long random string>
+# With G7_API_TOKEN set, POST /api/action, POST /api/settings and GET /api/logs
+# require `Authorization: Bearer <token>` (or `X-API-Token: <token>`) and return
+# 401 without it; cross-origin browser POSTs are rejected with 403 either way.
+# Keep the token in this unit (0644) or, better, in an EnvironmentFile:
+# EnvironmentFile=-/etc/g7-monitor/env
+# Environment=G7_DB_PATH=/var/lib/g7-monitor/metrics.db
+# Environment=G7_WEB_DIR=/usr/local/share/g7-monitor/web
+# Environment=G7_CONFIG=/etc/g7-monitor/config.toml
+ExecStart=/usr/local/bin/g7-monitor
+Restart=always
+RestartSec=3
+
+# Sane ceilings: the sampler is a handful of threads reading /proc and sysfs.
+MemoryMax=256M
+TasksMax=64
+Nice=-5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=4
+
+# Hardening. ReadWritePaths is required because the sampler writes the SQLite
+# database and re-reads disk SMART data on demand.
+NoNewPrivileges=no
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/var/lib/g7-monitor /run
+ProtectKernelTunables=yes
+ProtectControlGroups=no
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

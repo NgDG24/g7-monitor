@@ -1,0 +1,16 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Web dashboard
+web/node_modules
+web/dist
+web/tsconfig.tsbuildinfo
+web/.vite
+
+# Runtime data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+g7.db

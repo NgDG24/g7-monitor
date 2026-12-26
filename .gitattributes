@@ -1,0 +1,22 @@
+# Every text file is stored and checked out with LF, so the tree looks the same
+# on Linux (the target) and on Windows (the editor). CRLF only where a tool
+# insists on it.
+* text=auto eol=lf
+
+# Windows batch files break with LF line endings.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Real binaries: never touch these.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.sqlite binary
+*.db binary
