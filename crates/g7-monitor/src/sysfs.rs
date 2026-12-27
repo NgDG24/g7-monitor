@@ -71,25 +71,92 @@ pub fn cpu_model_from(text: &str) -> String {
     "Unknown CPU".to_string()
 }
 
-pub fn collect_cpu_ram(prev: &mut Option<(u64, u64)>) -> Value {
-    let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
-    let line = stat.lines().find(|l| l.starts_with("cpu ")).unwrap_or("");
-    let nums: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|x| x.parse::<u64>().ok())
-        .collect();
-    let idle = nums.get(3).copied().unwrap_or(0) + nums.get(4).copied().unwrap_or(0);
-    let total: u64 = nums.iter().sum();
-    let pct = match *prev {
-        Some((pt, pi)) if total > pt => {
-            let dt = (total - pt) as f64;
-            let di = idle.saturating_sub(pi) as f64;
-            (((dt - di) / dt) * 100.0).clamp(0.0, 100.0)
+/// One `/proc/stat` cpu line: total jiffies and idle (idle + iowait) jiffies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuSample {
+    pub total: u64,
+    pub idle: u64,
+}
+
+/// Parse `/proc/stat`: the aggregate `cpu` line first, then `cpu0`, `cpu1`, ...
+///
+/// Pure so the per-core maths can be unit tested on any machine. A line is only
+/// accepted when its fields are numeric, which keeps a truncated read harmless.
+pub fn parse_proc_stat(text: &str) -> Vec<CpuSample> {
+    let mut aggregate: Option<CpuSample> = None;
+    let mut cores: Vec<(usize, CpuSample)> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        let (index, tail) = if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            let split = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            match rest[..split].parse::<usize>() {
+                Ok(i) => (Some(i), &rest[split..]),
+                Err(_) => continue,
+            }
+        } else {
+            (None, rest)
+        };
+        let nums: Vec<u64> = tail
+            .split_whitespace()
+            .map(|x| x.parse::<u64>())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_default();
+        if nums.len() < 4 {
+            continue;
         }
+        let sample = CpuSample {
+            total: nums.iter().sum(),
+            idle: nums.get(3).copied().unwrap_or(0) + nums.get(4).copied().unwrap_or(0),
+        };
+        match index {
+            None => aggregate = Some(sample),
+            Some(i) => cores.push((i, sample)),
+        }
+    }
+    cores.sort_by_key(|(i, _)| *i);
+    let mut out = Vec::with_capacity(cores.len() + 1);
+    out.push(aggregate.unwrap_or_default());
+    out.extend(cores.into_iter().map(|(_, s)| s));
+    out
+}
+
+/// Busy percentage between two jiffie snapshots (0.0 when no time passed).
+fn busy_pct(prev: CpuSample, cur: CpuSample) -> f64 {
+    if cur.total <= prev.total {
+        return 0.0;
+    }
+    let dt = (cur.total - prev.total) as f64;
+    let di = cur.idle.saturating_sub(prev.idle) as f64;
+    let pct = (((dt - di) / dt) * 100.0).clamp(0.0, 100.0);
+    // one decimal is all the UI shows, and it keeps the JSON short
+    (pct * 10.0).round() / 10.0
+}
+
+/// `(aggregate_pct, per_core_pct)` between two `/proc/stat` snapshots.
+pub fn cpu_usage(prev: &[CpuSample], cur: &[CpuSample]) -> (f64, Vec<f64>) {
+    let cores = prev
+        .iter()
+        .skip(1)
+        .zip(cur.iter().skip(1))
+        .map(|(p, c)| busy_pct(*p, *c))
+        .collect::<Vec<f64>>();
+    let pct = match (prev.first(), cur.first()) {
+        (Some(p), Some(c)) => busy_pct(*p, *c),
         _ => 0.0,
     };
-    *prev = Some((total, idle));
+    (pct, cores)
+}
+
+pub fn collect_cpu_ram(prev: &mut Option<Vec<CpuSample>>) -> Value {
+    let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
+    let cur = parse_proc_stat(&stat);
+    let (pct, cores) = match prev.as_ref() {
+        Some(p) => cpu_usage(p, &cur),
+        None => (0.0, vec![0.0; cur.len().saturating_sub(1)]),
+    };
+    *prev = Some(cur);
 
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mut total_kb = 0u64;
@@ -113,6 +180,8 @@ pub fn collect_cpu_ram(prev: &mut Option<(u64, u64)>) -> Value {
 
     json!({
         "pct": crate::pricing::round1(pct),
+        "cores": cores,
+        "core_count": cores.len(),
         "model": cpu_model(),
         "load1": load.first().copied().unwrap_or(0.0),
         "load5": load.get(1).copied().unwrap_or(0.0),
@@ -308,9 +377,9 @@ pub fn smartctl(dev: &Path, standby_safe: bool) -> Option<Value> {
             let tail = l.split(':').nth(1).unwrap_or("").trim();
             health = tail.split_whitespace().next().unwrap_or("UNKNOWN").to_string();
         } else if l.starts_with("Device Model:") || l.starts_with("Model Number:") {
-            model = l.splitn(2, ':').nth(1).map(|s| s.trim().to_string());
+            model = l.split_once(':').map(|x| x.1).map(|s| s.trim().to_string());
         } else if l.starts_with("User Capacity:") {
-            capacity = l.splitn(2, ':').nth(1).map(|s| s.trim().to_string());
+            capacity = l.split_once(':').map(|x| x.1).map(|s| s.trim().to_string());
         } else if l.starts_with("Temperature:") {
             if temp_c.is_none() {
                 temp_c = l.split_whitespace().nth(1).and_then(|x| x.parse::<f64>().ok());
@@ -488,6 +557,61 @@ mod tests {
         assert_eq!(service_label("tailscaled"), "Tailscale VPN");
         assert_eq!(service_label("my-custom-daemon"), "My Custom Daemon");
         assert_eq!(service_label("g7-monitor"), "g7-monitor");
+    }
+
+    #[test]
+    fn proc_stat_parses_aggregate_and_every_core() {
+        let text = "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 25 0 25 450 0 0 0 0 0 0\ncpu1 75 0 75 350 0 0 0 0 0 0\ncpu2 10 0 10 980 0 0 0 0 0 0\nintr 5\nctxt 7\n";
+        let s = parse_proc_stat(text);
+        assert_eq!(s.len(), 4, "aggregate + 3 cores");
+        assert_eq!(s[0].total, 1000);
+        assert_eq!(s[0].idle, 800);
+        assert_eq!((s[1].total, s[1].idle), (500, 450));
+        assert_eq!((s[3].total, s[3].idle), (1000, 980));
+        // iowait (field 5) counts as idle
+        let with_iowait = parse_proc_stat("cpu 0 0 0 10 5 0 0 0\n");
+        assert_eq!(with_iowait[0].idle, 15);
+        // index 0 is always the aggregate, zeroed when /proc/stat is unreadable
+        assert_eq!(parse_proc_stat(""), vec![CpuSample::default()]);
+        // junk lines are skipped, never panicking
+        assert_eq!(
+            parse_proc_stat("cpu; bogus\ncpux 1 2 3 4\n"),
+            vec![CpuSample::default()]
+        );
+    }
+
+    #[test]
+    fn per_core_usage_is_computed_for_each_core() {
+        let prev = parse_proc_stat("cpu 100 0 100 800\ncpu0 0 0 0 100\ncpu1 0 0 0 100\n");
+        // core 0 fully busy, core 1 fully idle, aggregate halfway
+        let cur = parse_proc_stat("cpu 200 0 100 900\ncpu0 100 0 0 100\ncpu1 0 0 0 200\n");
+        let (agg, cores) = cpu_usage(&prev, &cur);
+        assert_eq!(cores.len(), 2);
+        assert_eq!(cores[0], 100.0);
+        assert_eq!(cores[1], 0.0);
+        assert_eq!(agg, 50.0);
+        // no elapsed time and mismatched snapshots never divide by zero
+        assert_eq!(cpu_usage(&cur, &cur).0, 0.0);
+        assert_eq!(cpu_usage(&[], &cur).1.len(), 0);
+        let (_, short) = cpu_usage(&prev, &cur[..2]);
+        assert_eq!(short.len(), 1);
+    }
+
+    #[test]
+    fn cpu_json_exposes_one_entry_per_core() {
+        let mut prev = None;
+        let first = collect_cpu_ram(&mut prev);
+        let cores = first.get("cores").and_then(|c| c.as_array()).expect("cores array");
+        assert!(!cores.is_empty(), "at least one core on any Linux box");
+        assert_eq!(
+            first.get("core_count").and_then(|c| c.as_u64()),
+            Some(cores.len() as u64)
+        );
+        let second = collect_cpu_ram(&mut prev);
+        assert_eq!(
+            second.get("cores").and_then(|c| c.as_array()).map(|a| a.len()),
+            Some(cores.len())
+        );
     }
 
     #[test]

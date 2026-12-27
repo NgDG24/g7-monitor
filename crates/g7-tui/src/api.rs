@@ -1,7 +1,7 @@
 //! Typed client for the g7-monitor HTTP API (`/api/stats`, `/api/history`,
 //! `/api/processes`, `/api/settings`, `/api/action`).
 //!
-//! Every field name mirrors the JSON emitted by g7-monitor 0.2.0 exactly.
+//! Every field name mirrors the JSON emitted by g7-monitor 0.3.0 exactly.
 //! Numeric values are `Option` because the monitor emits `null` for missing
 //! sensors (dead RAPL psys domain, parked HDD, absent battery...).
 
@@ -27,6 +27,17 @@ pub struct Client {
     base: String,
     token: Option<String>,
     agent: ureq::Agent,
+}
+
+/// Human message of a failed JSON response: `error` first, then `message`
+/// (reverse-proxy 502s and the notify backend report `message`).
+fn api_message(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|value| {
+        ["error", "message"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(|field| field.as_str()).map(str::to_string))
+    })
+    .filter(|message| !message.trim().is_empty())
 }
 
 impl Client {
@@ -93,10 +104,18 @@ impl Client {
             Ok(resp) => resp.into_json().map_err(|e| format!("POST {path}: invalid JSON ({e})")),
             Err(ureq::Error::Status(code, resp)) => {
                 let txt = resp.into_string().unwrap_or_default();
-                Err(format!("POST {path} → HTTP {code}: {}", txt.trim()))
+                // Prefer the human `error` field the monitor returns over raw HTTP noise.
+                let api_error = api_message(&txt);
+                Err(api_error.unwrap_or_else(|| format!("POST {path} failed (HTTP {code}): {}", txt.trim())))
             }
             Err(e) => Err(format!("POST {path}: {e}")),
         }
+    }
+
+    /// `POST /api/alerts/test` - deliver one test notification.
+    pub fn alerts_test(&self) -> Result<AlertsTestReply, String> {
+        let value = self.post_json("/api/alerts/test", serde_json::json!({}))?;
+        serde_json::from_value(value).map_err(|e| format!("alerts/test: unexpected reply ({e})"))
     }
 
     /// `POST /api/action` with an optional service unit target.
@@ -144,6 +163,69 @@ pub struct Stats {
     pub io: Io,
     pub alerts: Vec<Alert>,
     pub alerts_summary: AlertSummary,
+    pub docker: DockerStats,
+    /// Currency of every cost figure in this payload (`VND`, `USD`, ...).
+    pub currency_code: String,
+    pub currency_symbol: String,
+    pub currency_decimals: u32,
+    pub today_cost: f64,
+    pub month_cost: f64,
+    pub projected_30d_cost: f64,
+    pub webhook_enabled: bool,
+    pub webhook_configured: bool,
+    pub webhook_type: String,
+    pub notifications_active: i64,
+    pub last_notification: Option<Notification>,
+}
+
+/// Last push-notification attempt recorded by the monitor.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Notification {
+    pub ts: i64,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Docker overview: `available == false` means the host has no usable socket.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DockerStats {
+    pub available: bool,
+    pub reason: String,
+    pub count: i64,
+    pub running: i64,
+    pub cpu_pct: f64,
+    pub mem_mb: f64,
+    pub containers: Vec<Container>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Container {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub cpu_pct: Option<f64>,
+    pub mem_mb: Option<f64>,
+    pub mem_limit_mb: Option<f64>,
+}
+
+impl Container {
+    pub fn is_running(&self) -> bool {
+        self.state.eq_ignore_ascii_case("running")
+    }
+
+    /// Short id used by `docker:<id>` log requests and `docker_*` actions.
+    pub fn short_id(&self) -> &str {
+        self.id.get(..12).unwrap_or(&self.id)
+    }
+
+    pub fn log_target(&self) -> String {
+        format!("docker:{}", self.short_id())
+    }
 }
 
 /// Network throughput sampled from `/proc/net/dev`.
@@ -222,6 +304,8 @@ pub struct Battery {
 pub struct Cpu {
     pub model: String,
     pub pct: Option<f64>,
+    /// Per-core utilization in percent, in kernel order (`C0..Cn`).
+    pub cores: Vec<f64>,
     pub ram_pct: Option<f64>,
     pub ram_used_mb: Option<f64>,
     pub ram_total_mb: Option<f64>,
@@ -271,6 +355,15 @@ pub struct Energy {
     pub days_of_data: f64,
     pub rate_desc: String,
     pub today_scale: Option<f64>,
+    pub month: String,
+    // currency-aware costs (already rounded to `currency_decimals`)
+    pub today_cost: f64,
+    pub month_cost: f64,
+    pub proj_month_cost: f64,
+    pub projected_30d_cost: f64,
+    pub currency_code: String,
+    pub currency_symbol: String,
+    pub currency_decimals: u32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -335,6 +428,21 @@ pub struct Settings {
     pub evn_tiers_vnd: Vec<f64>,
     pub adapter_factor: f64,
     pub platform_base_w: f64,
+    /// Named currency + tariff bundle (`evn_vn`, `fixed_vn`, `us_avg`, ...).
+    pub preset: String,
+    pub currency_code: String,
+    pub currency_symbol: String,
+    pub currency_decimals: u32,
+    pub fixed_rate: f64,
+    pub alert_cpu_temp_c: f64,
+    pub alert_gpu_temp_c: f64,
+    pub alert_disk_pct: f64,
+    pub alert_cooldown_mins: i64,
+    pub webhook_enabled: bool,
+    pub webhook_type: String,
+    pub webhook_configured: bool,
+    pub webhook_url_masked: String,
+    pub telegram_chat_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -377,8 +485,20 @@ pub struct Sample {
 pub struct Daily {
     pub day: String,
     pub kwh: f64,
+    /// Legacy key: the cost rounded to a whole unit, so it reads `0` for every
+    /// sub-1.00 day in USD/EUR/GBP.
     pub vnd: f64,
+    /// Decimal-preserving cost in the active currency (g7-monitor >= 0.3.0).
+    pub cost: Option<f64>,
+    pub currency: String,
     pub pricing_mode: String,
+}
+
+impl Daily {
+    /// Daily cost in the active currency, preferring the unrounded `cost` field.
+    pub fn cost_value(&self) -> f64 {
+        self.cost.unwrap_or(self.vnd)
+    }
 }
 
 impl History {
@@ -479,6 +599,29 @@ pub struct SettingsReply {
     pub error: Option<String>,
 }
 
+/// `POST /api/alerts/test`: what the remote endpoint answered.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AlertsTestReply {
+    pub ok: bool,
+    pub webhook_type: String,
+    pub masked_url: String,
+    pub message: Option<String>,
+    pub error: Option<String>,
+    pub last_notification: Option<Notification>,
+}
+
+impl AlertsTestReply {
+    pub fn summary(&self) -> String {
+        if !self.ok {
+            return self.error.clone().unwrap_or_else(|| "the test notification failed".into());
+        }
+        let channel = if self.webhook_type.trim().is_empty() { "webhook" } else { self.webhook_type.trim() };
+        let message = self.message.clone().unwrap_or_else(|| "delivered".into());
+        format!("{channel} test: {}", truncate(message.trim().to_string(), 90))
+    }
+}
+
 fn truncate(s: String, max: usize) -> String {
     if s.chars().count() <= max {
         return s;
@@ -492,15 +635,19 @@ fn truncate(s: String, max: usize) -> String {
 /// the monitor shows up as a test failure instead of a blank TUI cell.
 #[cfg(test)]
 pub mod fixtures {
-    /// Field-for-field copy of the live `/api/stats` payload (g7-monitor 0.1.0).
+    /// Field-for-field copy of the live `/api/stats` payload (g7-monitor 0.3.0).
     pub const STATS_FIXTURE: &str = r#"{
       "addr":"198.51.100.10",
       "battery":{"capacity":100.0,"current_a":0.001,"cycles":0.0,"end_threshold":60.0,
         "full_wh":62.9,"health_pct":100.0,"present":true,"status":"Charging",
         "voltage_v":17.06,"wear_pct":0.0},
-      "cpu":{"model":"Example Quad-Core CPU","load1":0.17,"load15":0.53,"load5":0.44,"pct":0.6,"ram_pct":14.2,
+      "cpu":{"cores":[12.5,3.0,0.0,50.0,99.0,7.5,0.0,1.0],"model":"Example Quad-Core CPU",
+        "load1":0.17,"load15":0.53,"load5":0.44,"pct":0.6,"ram_pct":14.2,
         "ram_total_mb":15676,"ram_used_mb":2226},
       "cpu_temp":43.0,
+      "currency_code":"VND","currency_decimals":0,"currency_symbol":"VND",
+      "docker":{"available":false,"containers":[],"count":0,"cpu_pct":0.0,"mem_mb":0.0,
+        "reason":"docker socket not found","running":0},
       "disks":[
         {"device":"/dev/sdb","key":"ssd","label":"System SSD",
          "mount":"/","pct":13.7,
@@ -513,11 +660,13 @@ pub mod fixtures {
          "smart":{"health":"PASSED","model":"Generic SATA HDD 1TB","power_on_hours":19333.0,
            "reallocated":0.0,"stale":true,"state":"STANDBY","temp_c":33.0},
          "total_gb":931.0,"used_gb":342.0}],
-      "energy":{"acc_start_ts":1798266565,"avg_daily_kwh":0.205,"days_of_data":1.0,
-        "month":"2026-12","month_kwh":0.007347,"month_vnd":27.0,"proj30_kwh":6.155,
-        "proj30_vnd":22269.0,"proj_month_kwh":6.36,"proj_month_vnd":23011.0,
-        "rate_desc":"EVN tier 5 (3,350 VND/kWh) + 8% VAT","today_kwh":0.007347,
-        "today_scale":27.9,"today_vnd":27.0},
+      "energy":{"acc_start_ts":1798266565,"avg_daily_kwh":0.205,"currency_code":"VND",
+        "currency_decimals":0,"currency_symbol":"VND","days_of_data":1.0,
+        "month":"2026-12","month_cost":27.0,"month_kwh":0.007347,"month_vnd":27.0,
+        "proj30_kwh":6.155,"proj30_vnd":22269.0,"proj_month_cost":23011.0,
+        "proj_month_kwh":6.36,"proj_month_vnd":23011.0,"projected_30d_cost":22269.0,
+        "rate_desc":"EVN tier 5 (3,350 VND/kWh) + 8% VAT","today_cost":27.0,
+        "today_kwh":0.007347,"today_scale":27.9,"today_vnd":27.0},
       "gpu":{"mem_total_mb":4096.0,"mem_used_mb":363.0,"name":"Example Graphics Adapter",
         "present":true,"pstate":"P8","temp":38.0,"util":0.0},
       "gpu_temp":38.0,
@@ -531,10 +680,17 @@ pub mod fixtures {
         {"active":true,"label":"Remote Desktop","manageable":true,"protected":false,"state":"active","unit":"gnome-remote-desktop.service"},
         {"active":true,"label":"SSH","manageable":false,"protected":true,"state":"active","unit":"ssh.socket"}],
       "meta":{"auth_required":false,"max_log_lines":200,"platform_base_w":6.0,
-        "retention_days":7,"sample_interval_sec":30,"version":"0.2.0"},
-      "settings":{"adapter_factor":1.15,"evn_marginal_tier":5,"evn_mode":"marginal",
+        "retention_days":7,"sample_interval_sec":30,"version":"0.3.0"},
+      "settings":{"adapter_factor":1.15,"alert_cooldown_mins":15,
+        "alert_cpu_temp_c":80.0,"alert_disk_pct":85.0,"alert_gpu_temp_c":80.0,
+        "currency_code":"VND","currency_decimals":0,"currency_symbol":"VND",
+        "evn_marginal_tier":5,"evn_mode":"marginal",
         "evn_tiers_vnd":[1984.0,2050.0,2380.0,2998.0,3350.0,3460.0],"evn_vat_pct":8.0,
-        "fixed_rate_vnd":3500.0,"platform_base_w":6.0,"pricing_mode":"evn"},
+        "fixed_rate":3500.0,"fixed_rate_vnd":3500.0,"platform_base_w":6.0,
+        "preset":"evn_vn","pricing_mode":"evn","telegram_chat_id":"",
+        "tiers":[1984.0,2050.0,2380.0,2998.0,3350.0,3460.0],
+        "webhook_configured":false,"webhook_enabled":false,"webhook_type":"generic",
+        "webhook_url_masked":""},
       "net":{"iface":"tailscale0","lan_ip":"192.0.2.10","rx_bytes_per_sec":1240.5,
         "rx_total_bytes":8123456789.0,"tailscale_ip":"198.51.100.10",
         "tx_bytes_per_sec":98.25,"tx_total_bytes":1234567890.0,
@@ -547,9 +703,22 @@ pub mod fixtures {
         {"detail":"95.1 °C (limit 90 °C) - throttle or shutdown risk","id":"cpu_temp",
         "severity":"critical","title":"CPU temperature critical"}],
       "alerts_summary":{"critical":1,"total":2,"warning":1},
+      "last_notification":{"message":"generic webhook answered HTTP 204","ok":true,
+        "ts":1798269600},
+      "notifications_active":1,
+      "month_cost":27.0,"projected_30d_cost":22269.0,"today_cost":27.0,
+      "webhook_configured":false,"webhook_enabled":false,"webhook_type":"generic",
       "temps":{"ambient":25.0,"cpu":43.0,"cpu_max":43.0,"fan_rpm":null,"pch":41.0,
         "ssd_sysfs":null,"wifi":41.0},
       "today_vn":"2026-12-26","ts":1798269657,"uptime_sec":44603,"wall_w":7.9}"#;
+
+    /// Docker section of a host where the socket is reachable.
+    pub const DOCKER_FIXTURE: &str = r#"{"available":true,"containers":[
+      {"cpu_pct":1.5,"id":"a1b2c3d4e5f60718","image":"nginx:alpine","mem_limit_mb":64.0,
+       "mem_mb":12.5,"name":"web","state":"running","status":"Up 2 hours"},
+      {"cpu_pct":null,"id":"0f1e2d3c4b5a6978","image":"redis:7","mem_limit_mb":null,
+       "mem_mb":null,"name":"cache","state":"exited","status":"Exited (0) 3 hours ago"}],
+      "count":2,"cpu_pct":1.5,"mem_mb":12.5,"reason":"","running":1}"#;
 
     pub const HISTORY_FIXTURE: &str = r#"{"bucket_sec":600,
       "daily":[{"day":"2026-12-26","kwh":0.007,"pricing_mode":"evn","vnd":27.0}],"hours":24,
@@ -558,14 +727,24 @@ pub mod fixtures {
       {"cpu_pct":1.0,"cpu_temp":45.5,"gpu_temp":42.5,"net_rx_mbps":0.0,
         "net_tx_mbps":0.0,"ts":1798267800,"wall_w":8.2}]}"#;
 
+    /// `/api/history` from a USD-tariff host: `vnd` rounds to `0`, `cost` keeps
+    /// the cents, which is exactly the case the TUI used to print as `$0.00`.
+    pub const USD_HISTORY_FIXTURE: &str = r#"{"bucket_sec":600,
+      "daily":[
+        {"cost":0.06,"currency":"USD","day":"2026-12-25","kwh":0.1935,"pricing_mode":"fixed","vnd":0},
+        {"cost":0.11,"currency":"USD","day":"2026-12-26","kwh":0.3548,"pricing_mode":"fixed","vnd":0}],
+      "hours":24,
+      "series":[{"cpu_pct":1.0,"cpu_temp":45.5,"gpu_temp":42.5,"net_rx_mbps":0.0,
+        "net_tx_mbps":0.0,"ts":1798267800,"wall_w":8.2}]}"#;
+
     pub const LOGS_FIXTURE: &str = r#"{"count":2,"exit_code":0,"lines":[
       "2026-12-26T14:20:55+07:00 host systemd[1]: Started Samba SMB Daemon.",
       "2026-12-26T14:21:02+07:00 host smbd[812]: ready to serve connections"],
       "requested_lines":2,"service":"smbd","ts":1798269661,"unit":"smbd"}"#;
 
     pub const PROCESSES_FIXTURE: &str = r#"{"count":15,"processes":[
-      {"cpu_pct":50.0,"mem_mb":10.6,"name":"curl","pid":43058,"user":"giang-n+"},
-      {"cpu_pct":5.8,"mem_mb":382.0,"name":"gnome-shell","pid":5075,"user":"giang-n+"}],
+      {"cpu_pct":50.0,"mem_mb":10.6,"name":"curl","pid":43058,"user":"svc"},
+      {"cpu_pct":5.8,"mem_mb":382.0,"name":"gnome-shell","pid":5075,"user":"desk"}],
       "ts":1798269661}"#;
 }
 
@@ -600,8 +779,27 @@ mod tests {
         assert_eq!(s.cpu.model, "Example Quad-Core CPU");
         assert!(s.services[0].manageable);
         assert!(s.services[1].protected);
-        assert_eq!(s.meta.version, "0.2.0");
+        assert_eq!(s.meta.version, "0.3.0");
         assert_eq!(s.meta.max_log_lines, 200);
+        assert_eq!(s.cpu.cores.len(), 8);
+        assert_eq!(s.cpu.cores[4], 99.0);
+        assert_eq!(s.currency_code, "VND");
+        assert_eq!(s.currency_decimals, 0);
+        assert_eq!(s.today_cost, 27.0);
+        assert_eq!(s.projected_30d_cost, 22269.0);
+        assert_eq!(s.energy.today_cost, 27.0);
+        assert_eq!(s.energy.proj_month_cost, 23011.0);
+        assert_eq!(s.energy.currency_symbol, "VND");
+        assert!(!s.docker.available);
+        assert!(s.docker.containers.is_empty());
+        assert_eq!(s.settings.preset, "evn_vn");
+        assert_eq!(s.settings.alert_cpu_temp_c, 80.0);
+        assert_eq!(s.settings.alert_disk_pct, 85.0);
+        assert!(!s.settings.webhook_enabled);
+        assert_eq!(s.notifications_active, 1);
+        let last = s.last_notification.as_ref().expect("last_notification must parse");
+        assert!(last.ok);
+        assert!(last.message.contains("HTTP 204"));
         assert_eq!(s.io.ssd_write_bps, Some(4096.0));
         assert_eq!(s.alerts.len(), 2);
         assert!(s.alerts[1].is_critical());
@@ -660,6 +858,64 @@ mod tests {
         let bad: ActionReply =
             serde_json::from_str(r#"{"ok":false,"error":"ssh is protected"}"#).unwrap();
         assert_eq!(bad.summary(), "ssh is protected");
+    }
+
+    #[test]
+    fn docker_section_and_alert_test_replies_parse() {
+        let docker: DockerStats =
+            serde_json::from_str(DOCKER_FIXTURE).expect("docker must deserialize");
+        assert!(docker.available);
+        assert_eq!(docker.count, 2);
+        assert_eq!(docker.running, 1);
+        assert_eq!(docker.containers[0].name, "web");
+        assert!(docker.containers[0].is_running());
+        assert!(!docker.containers[1].is_running());
+        assert_eq!(docker.containers[0].log_target(), "docker:a1b2c3d4e5f6");
+
+        let reply: AlertsTestReply = serde_json::from_str(
+            r#"{"ok":true,"webhook_type":"discord","masked_url":"https://example.test/***",
+                "message":"discord answered HTTP 204",
+                "last_notification":{"message":"discord answered HTTP 204","ok":true,"ts":1798269600}}"#,
+        )
+        .unwrap();
+        assert!(reply.summary().contains("discord test") && reply.summary().contains("HTTP 204"));
+        let failed: AlertsTestReply = serde_json::from_str(
+            r#"{"ok":false,"error":"no webhook configured: enable notifications and set a URL first"}"#,
+        )
+        .unwrap();
+        assert!(failed.summary().contains("no webhook configured"));
+    }
+
+    #[test]
+    fn daily_cost_prefers_the_decimal_field() {
+        let vnd: History = serde_json::from_str(HISTORY_FIXTURE).unwrap();
+        assert_eq!(vnd.daily[0].cost, None);
+        // No `cost` (older monitor): the legacy whole-unit value is the fallback.
+        assert!((vnd.daily[0].cost_value() - 27.0).abs() < 1e-9);
+
+        let usd: History = serde_json::from_str(USD_HISTORY_FIXTURE).unwrap();
+        assert_eq!(usd.daily[0].cost, Some(0.06));
+        assert_eq!(usd.daily[0].currency, "USD");
+        // `vnd` alone would round to 0.00 - `cost` is why the cents survive.
+        assert!((usd.daily[0].cost_value() - 0.06).abs() < 1e-9);
+        assert!((usd.daily[1].cost_value() - 0.11).abs() < 1e-9);
+    }
+
+    #[test]
+    fn failed_posts_surface_the_server_message() {
+        // Notify/alert errors use `error` ...
+        assert_eq!(
+            api_message(r#"{"ok":false,"error":"no webhook configured"}"#).as_deref(),
+            Some("no webhook configured")
+        );
+        // ... while reverse-proxy 502s use `message`.
+        assert_eq!(
+            api_message(r#"{"message":"upstream connect error or disconnect"}"#).as_deref(),
+            Some("upstream connect error or disconnect")
+        );
+        assert_eq!(api_message(r#"{"ok":false}"#), None);
+        assert_eq!(api_message(r#"{"error":"   "}"#), None);
+        assert_eq!(api_message("<html>bad gateway</html>"), None);
     }
 
     #[test]

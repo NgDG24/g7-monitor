@@ -11,6 +11,9 @@
 #   g7-stats --settings       # current tariff / adapter settings
 #   g7-stats --csv            # daily kWh + cost history as CSV
 #
+# `--logs docker:<id|name> [N]` reads the last N lines of a container log.
+# Costs are printed in the configured currency (see /api/settings).
+#
 # The API base defaults to $G7_MONITOR_URL, then http://127.0.0.1:8080.
 # When the server runs with G7_API_TOKEN set, export the same token here and it
 # is sent on the endpoints that require it (/api/logs, /api/settings, /api/action).
@@ -47,6 +50,8 @@ get() {
 # `|| true` keeps a missing key from tripping `set -e` in a pipeline.
 json_str() { grep -o "\"$1\":\"[^\"]*\"" 2>/dev/null | head -1 | cut -d'"' -f4 || true; }
 json_num() { grep -o "\"$1\":-\{0,1\}[0-9][0-9.]*" 2>/dev/null | head -1 | cut -d: -f2 || true; }
+# boolean as the literal true/false
+json_bool() { grep -o "\"$1\":\(true\|false\)" 2>/dev/null | head -1 | cut -d: -f2 || true; }
 
 # "1.4 MB/s" style, never in bits so rx/tx stay comparable with disk I/O.
 human_rate() {
@@ -56,6 +61,36 @@ human_rate() {
     i = 1
     while (v >= 1024 && i < 5) { v /= 1024; i++ }
     printf (i == 1 ? "%.0f %s" : "%.1f %s"), v, u[i]
+  }'
+}
+
+# Money with the configured decimals; the API already sends a label like
+# "12345 VND", so this is only the fallback when the label is missing.
+human_money() { # $1 = amount, $2 = decimals, $3 = currency code/symbol
+  awk -v v="${1:-}" -v d="${2:-0}" -v c="${3:-}" 'BEGIN {
+    if (v == "") { print "n/a"; exit }
+    if (d !~ /^[0-9]$/) d = 0
+    printf ("%.*f%s"), d, v, (c == "" ? "" : " " c)
+  }'
+}
+
+# "8 cores · avg 23.4% · peak 71.0%" from the cpu.cores array.
+core_summary() { # $1 = "[1.0,2.0,...]", $2 = aggregate pct
+  awk -v raw="${1:-}" -v agg="${2:-}" 'BEGIN {
+    gsub(/[\[\]]/, "", raw)
+    n = 0; sum = 0; peak = 0
+    if (raw != "") {
+      m = split(raw, a, ",")
+      for (i = 1; i <= m; i++) {
+        if (a[i] == "") continue
+        v = a[i] + 0
+        n++; sum += v
+        if (v > peak) peak = v
+      }
+    }
+    if (agg == "") agg = (n > 0 ? sum / n : 0)
+    if (n == 0) { printf "%.1f%% busy", agg; exit }
+    printf "%d cores · avg %.1f%% · peak %.1f%%", n, agg, peak
   }'
 }
 
@@ -127,6 +162,33 @@ cmd_report() {
   # grep exits 1 when every service is active; keep that out of `set -e`.
   n_inactive="$(printf '%s' "$stats" | grep -o '"active":false' | wc -l | tr -d ' ' || true)"
 
+  local cpu_pct cores_raw cur_code cur_dec today_cost today_label
+  local docker_obj docker_avail docker_count docker_running docker_reason docker_line
+
+  cpu_pct="$(printf '%s' "$stats" | grep -o '"cpu":{[^}]*}' | json_num pct || true)"
+  cores_raw="$(printf '%s' "$stats" | grep -o '"cpu":{[^}]*}' | grep -o '"cores":\[[^]]*\]' | sed 's/.*\[//; s/\].*//' || true)"
+  cur_code="$(printf '%s' "$stats" | json_str currency_code)"
+  cur_dec="$(printf '%s' "$stats" | json_num currency_decimals)"
+  today_cost="$(printf '%s' "$stats" | json_num today_cost)"
+  today_label="$(printf '%s' "$stats" | json_str today_cost_label)"
+  # Docker is optional: with no socket the API still answers with the section.
+  # The `containers` array is dropped first and the remaining `"docker":{...}`
+  # object is read field by field, so the JSON key order does not matter.
+  docker_obj="$(printf '%s' "$stats" \
+    | sed -e 's/"containers":\[[^]]*\]//g' -e 's/,,*/,/g' -e 's/,}/}/g' \
+    | grep -o '"docker":{[^}]*}' || true)"
+  docker_avail="$(printf '%s' "$docker_obj" | json_bool available)"
+  docker_count="$(printf '%s' "$docker_obj" | json_num count)"
+  docker_running="$(printf '%s' "$docker_obj" | json_num running)"
+  docker_reason="$(printf '%s' "$docker_obj" | json_str reason)"
+  if [ "$docker_avail" = "true" ]; then
+    docker_line="$(printf '%s containers, %s running' "${docker_count:-0}" "${docker_running:-0}")"
+  elif [ -n "$docker_reason" ]; then
+    docker_line="$(printf 'not available (%s)' "$docker_reason")"
+  else
+    docker_line="not available"
+  fi
+
   local ssd_c hdd_c
   ssd_c="$(colour_of "$(pct_colour "${ssd_pct:-0}")")"
   hdd_c="$(colour_of "$(pct_colour "${hdd_pct:-0}")")"
@@ -134,13 +196,21 @@ cmd_report() {
   printf '%s g7-monitor %s %s(%s)%s\n' "$B" "$R" "$CY" "$BASE" "$R"
   row "Host" "$(printf '%s%s%s%s%s' "$B" "${host:-unknown}" "$R" "${addr:+ ($addr)}" "")"
   row "CPU" "${model:-Unknown CPU}"
+  row "CPU cores" "$(core_summary "$cores_raw" "$cpu_pct")"
   row "Wall power" "$(printf '%s%s%s' "$GR" "$(human_watts "$wall")" "$R")  ${DIM}platform base $(human_watts "$base_w"), adapter-scaled${R}"
   row "CPU temp" "${cpu_t:-n/a} °C    ${DIM}GPU${R} ${gpu_t:-n/a} °C"
   row "Network" "$(printf '%sDOWN%s %s   %sUP%s %s' "$CY" "$R" "$(human_rate "$rx")" "$MA" "$R" "$(human_rate "$tx")")"
   row "Disk I/O" "$(printf 'SSD %s read / %s write   HDD %s read / %s write' \
     "$(human_rate "$sread")" "$(human_rate "$swrite")" "$(human_rate "$hread")" "$(human_rate "$hwrite")")"
   row "Disk use" "$(printf 'SSD %s%s%%%s   HDD %s%s%%%s' "$ssd_c" "${ssd_pct:-n/a}" "$R" "$hdd_c" "${hdd_pct:-n/a}" "$R")"
-  row "Energy today" "$(printf '%s kWh' "${today_kwh:-n/a}")"
+  local money
+  if [ -n "$today_label" ]; then
+    money="$today_label"
+  else
+    money="$(human_money "$today_cost" "${cur_dec:-0}" "${cur_code:-}")"
+  fi
+  row "Energy today" "$(printf '%s kWh  %s%s%s' "${today_kwh:-n/a}" "$GR" "$money" "$R")"
+  row "Docker" "$docker_line"
   row "Services" "$(printf '%s of the allowlist inactive' "${n_inactive:-0}")"
 
   if [ "${alerts_total:-0}" -gt 0 ] 2>/dev/null; then

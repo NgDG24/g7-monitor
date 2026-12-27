@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::detect::Devices;
+use crate::notify::Notifier;
 use crate::settings::Settings;
 
 pub struct App {
@@ -25,6 +26,9 @@ pub struct App {
     pub pending_kwh: Mutex<f64>,
     /// Last known HDD SMART payload, kept across restarts via `settings`.
     pub smart_cache: Mutex<HashMap<String, Value>>,
+    /// Alert dispatcher state: which alerts are firing and when each was last
+    /// pushed, plus the outcome of the last delivery attempt.
+    pub notifier: Mutex<Notifier>,
 }
 
 impl App {
@@ -49,6 +53,14 @@ impl App {
 
     pub fn live_str(&self, section: &str, key: &str) -> Option<String> {
         Some(self.live_val(section, key)?.as_str()?.to_string())
+    }
+
+    /// `{ "ts": .., "ok": .., "message": .. }` of the last webhook attempt.
+    pub fn last_notification(&self) -> Value {
+        self.notifier
+            .lock()
+            .map(|n| n.last_json())
+            .unwrap_or(Value::Null)
     }
 
     pub fn settings_snapshot(&self) -> Settings {

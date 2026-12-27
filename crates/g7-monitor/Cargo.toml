@@ -12,7 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# webhook delivery only: reused from the existing lockfile, called from
+# spawn_blocking so the async runtime never blocks on DNS or TLS
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }

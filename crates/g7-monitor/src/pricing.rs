@@ -43,7 +43,7 @@ pub fn civil_from_days(z: i64) -> String {
 /// - `evn` + `progressive`: every kWh walks the 6 tiers, then VAT on top.
 /// - `evn` + `marginal`: every kWh priced at the single selected tier, then VAT.
 pub fn calc_vnd(s: &Settings, kwh: f64) -> f64 {
-    if !(kwh > 0.0) || !kwh.is_finite() {
+    if kwh <= 0.0 || !kwh.is_finite() {
         return 0.0;
     }
     if s.pricing_mode == "fixed" {
@@ -75,6 +75,47 @@ pub fn calc_vnd(s: &Settings, kwh: f64) -> f64 {
         kwh * s.tier_rate((s.evn_marginal_tier.clamp(1, 6) - 1) as usize)
     };
     raw * (1.0 + vat)
+}
+
+/// Cost under the configured display currency.
+///
+/// `calc_vnd` already works in "rate units", so switching `currency_code` and
+/// the rate together (a preset) is enough; the arithmetic is unchanged and the
+/// legacy `*_vnd` JSON keys keep their old meaning for VND installs.
+pub fn calc_cost(s: &Settings, kwh: f64) -> f64 {
+    calc_vnd(s, kwh)
+}
+
+/// Round a money amount to the configured number of decimals (0..=4).
+pub fn round_money(s: &Settings, v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let factor = 10f64.powi(s.currency_decimals.min(4) as i32);
+    (v * factor).round() / factor
+}
+
+/// Plain amount with the configured decimals, e.g. `12345` or `0.42`.
+///
+/// Used by the CSV export, where a symbol would break the column format.
+pub fn format_amount(s: &Settings, v: f64) -> String {
+    let decimals = s.currency_decimals.min(4) as usize;
+    format!("{:.1$}", round_money(s, v), decimals)
+}
+
+/// Amount with its symbol, e.g. `3500 VND`, `$0.42` or `€12.30`.
+pub fn format_money(s: &Settings, v: f64) -> String {
+    let amount = format_amount(s, v);
+    let symbol = s.currency_symbol.trim();
+    if symbol.is_empty() {
+        return amount;
+    }
+    // `VND`, `USD` style codes follow the amount; `$`, `€`, `£` lead it.
+    if symbol.chars().any(|c| c.is_ascii_alphabetic()) {
+        format!("{amount} {symbol}")
+    } else {
+        format!("{symbol}{amount}")
+    }
 }
 
 pub fn days_in_month(ym: &str) -> i64 {
@@ -174,6 +215,48 @@ mod tests {
         // 2026-12-26T18:30:00Z is 2026-12-27 01:30 in Vietnam (UTC+7)
         assert_eq!(vn_date(1_798_309_800), "2026-12-27");
         assert_eq!(vn_date(1_798_300_000), "2026-12-26");
+    }
+
+    #[test]
+    fn money_formatting_follows_the_currency() {
+        // VND (default): no decimals, code after the amount
+        let st = s();
+        assert_eq!(format_amount(&st, 12_345.7), "12346");
+        assert_eq!(format_money(&st, 12_345.7), "12346 VND");
+        assert_eq!(round_money(&st, 12_345.6), 12_346.0);
+
+        // USD: two decimals, `$` prefixed
+        let mut st = s();
+        st.apply_patch(&serde_json::json!({ "preset": "us_avg" }));
+        assert_eq!(format_amount(&st, 0.4237), "0.42");
+        assert_eq!(format_money(&st, 0.4237), "$0.42");
+        assert!((calc_cost(&st, 10.0) - 1.7).abs() < 1e-9);
+
+        // EUR keeps the symbol in front, JPY style codes stay behind
+        let mut st = s();
+        st.currency_symbol = "€".into();
+        st.currency_code = "EUR".into();
+        st.currency_decimals = 2;
+        assert_eq!(format_money(&st, 12.3), "€12.30");
+        let mut st = s();
+        st.currency_symbol = "JPY".into();
+        st.currency_decimals = 0;
+        assert_eq!(format_money(&st, 12.6), "13 JPY");
+
+        // empty / nonsense values never panic
+        let mut st = s();
+        st.currency_symbol = String::new();
+        assert_eq!(format_money(&st, 7.0), "7");
+        assert_eq!(format_money(&st, f64::NAN), "0");
+        assert_eq!(round_money(&st, f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn currency_aware_cost_matches_the_legacy_vnd_field() {
+        let st = s();
+        for kwh in [0.0, 0.5, 12.5, 450.0] {
+            assert_eq!(calc_cost(&st, kwh), calc_vnd(&st, kwh));
+        }
     }
 
     #[test]

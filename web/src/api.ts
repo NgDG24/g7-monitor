@@ -114,15 +114,81 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
 
 // --------------------------------------------------------------------- types
 
+/** Webhook flavours the backend knows about (`webhook_type`). */
+export type WebhookType = "discord" | "telegram" | "ntfy" | "generic";
+
+/**
+ * `settings` object of `GET /api/stats` (mirrors `Settings::to_json()`).
+ *
+ * The legacy `_vnd` keys stay next to their currency-neutral twins so the UI
+ * keeps working against older servers; the currency fields describe what the
+ * numbers actually mean.
+ */
 export type Settings = {
   pricing_mode: "evn" | "fixed";
   fixed_rate_vnd: number;
+  fixed_rate?: number;
   evn_vat_pct: number;
   evn_mode: "progressive" | "marginal";
   evn_marginal_tier: number;
   evn_tiers_vnd: number[];
+  tiers?: number[];
   adapter_factor: number;
   platform_base_w: number;
+  currency_code: string;
+  currency_symbol: string;
+  currency_decimals: number;
+  preset: string;
+  alert_cpu_temp_c: number;
+  alert_gpu_temp_c: number;
+  alert_disk_pct: number;
+  alert_cooldown_mins: number;
+  webhook_enabled: boolean;
+  webhook_type: WebhookType;
+  webhook_configured: boolean;
+  /** Secret-free rendering of the stored URL, e.g. `https://ntfy.sh/••••`. */
+  webhook_url_masked: string;
+  telegram_chat_id: string;
+};
+
+/**
+ * Body of `POST /api/settings`. Every field is optional and omitted values keep
+ * the stored setting, which is how the masked webhook URL stays untouched.
+ */
+export type SettingsPatch = {
+  pricing_mode?: "evn" | "fixed";
+  fixed_rate?: number;
+  evn_vat_pct?: number;
+  evn_mode?: "progressive" | "marginal";
+  evn_marginal_tier?: number;
+  tiers?: number[];
+  adapter_factor?: number;
+  platform_base_w?: number;
+  currency_code?: string;
+  currency_symbol?: string;
+  currency_decimals?: number;
+  preset?: string;
+  alert_cpu_temp_c?: number;
+  alert_gpu_temp_c?: number;
+  alert_disk_pct?: number;
+  alert_cooldown_mins?: number;
+  webhook_enabled?: boolean;
+  webhook_type?: WebhookType;
+  /** Omit to keep the stored secret, send `""` to clear it. */
+  webhook_url?: string;
+  telegram_chat_id?: string;
+};
+
+/** `last_notification` of `/api/stats` and `/api/alerts/test`. */
+export type LastNotification = { ts: number; ok: boolean; message: string } | null;
+
+export type AlertTestResp = {
+  ok: boolean;
+  webhook_type?: WebhookType;
+  masked_url?: string;
+  message?: string;
+  error?: string;
+  last_notification?: LastNotification;
 };
 
 export type Meta = {
@@ -139,6 +205,10 @@ export type Meta = {
   monitored_only_services?: string[];
 };
 
+/**
+ * `energy` section. Amounts are in the active currency unit: the newer
+ * `*_cost` keys are preferred, the legacy `*_vnd` keys stay as a fallback.
+ */
 export type Energy = {
   today_kwh: number;
   month_kwh: number;
@@ -148,6 +218,13 @@ export type Energy = {
   month_vnd: number;
   proj_month_vnd: number;
   proj30_vnd: number;
+  today_cost?: number;
+  month_cost?: number;
+  proj_month_cost?: number;
+  projected_30d_cost?: number;
+  currency_code?: string;
+  currency_symbol?: string;
+  currency_decimals?: number;
   rate_desc: string;
   avg_daily_kwh: number;
   month: string;
@@ -171,6 +248,8 @@ export type Power = {
 export type CpuInfo = {
   model?: string | null;
   pct?: number;
+  /** Per-core utilisation percentages, `Core 0 .. Core N-1`. */
+  cores?: number[];
   load1?: number;
   load5?: number;
   load15?: number;
@@ -245,6 +324,32 @@ export type Service = {
 
 export type NetIface = { name: string; rx_bytes_per_sec?: number | null; tx_bytes_per_sec?: number | null };
 
+/** One container of the optional Docker section (`/api/stats` → `docker`). */
+export type DockerContainer = {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  cpu_pct?: number | null;
+  mem_mb?: number | null;
+  mem_limit_mb?: number | null;
+};
+
+/** `docker` section: `available: false` and empty on hosts without a socket. */
+export type DockerInfo = {
+  available: boolean;
+  /** Human reason the section is empty (`reason`, or `error` on daemon failures). */
+  reason?: string;
+  error?: string;
+  count?: number;
+  running?: number;
+  /** Optional: a cold or unreachable daemon omits these, so never deref blindly. */
+  cpu_pct?: number | null;
+  mem_mb?: number | null;
+  containers?: DockerContainer[];
+};
+
 export type Net = {
   iface?: string;
   rx_bytes_per_sec?: number | null;
@@ -296,6 +401,18 @@ export type Stats = {
   disk_io?: DiskIo | null;
   alerts?: Alert[];
   alerts_summary?: AlertSummary;
+  docker?: DockerInfo | null;
+  currency_code?: string;
+  currency_symbol?: string;
+  currency_decimals?: number;
+  today_cost?: number;
+  month_cost?: number;
+  projected_30d_cost?: number;
+  webhook_enabled?: boolean;
+  webhook_type?: WebhookType;
+  webhook_configured?: boolean;
+  last_notification?: LastNotification;
+  notifications_active?: number;
 };
 
 export type HistoryPoint = {
@@ -308,7 +425,23 @@ export type HistoryPoint = {
   net_tx_mbps?: number | null;
 };
 
-export type DailyRow = { day: string; kwh: number; vnd: number; pricing_mode?: string };
+/**
+ * Daily energy history row. `vnd` is the cost in the *active* currency unit
+ * (legacy key name kept by the backend).
+ */
+export type DailyRow = {
+  day: string;
+  kwh: number;
+  /** Legacy key: the cost rounded to a whole unit, useless below 1.00 (USD/EUR). */
+  vnd: number;
+  /** Decimal-preserving cost in the active currency - preferred when present. */
+  cost?: number | null;
+  currency?: string;
+  pricing_mode?: string;
+};
+
+/** Cost of one daily history row, preferring the unrounded `cost` field. */
+export const dailyCost = (row: DailyRow): number => row.cost ?? row.vnd ?? 0;
 
 export type History = {
   hours: number;
@@ -361,8 +494,11 @@ export const getLogs = (service: string, lines = 80): Promise<Logs> =>
     `/api/logs?service=${encodeURIComponent(service)}&lines=${Math.min(200, Math.max(1, Math.round(lines)))}`,
   );
 
-export const saveSettings = (patch: Partial<Settings>): Promise<SettingsResp> =>
+export const saveSettings = (patch: SettingsPatch): Promise<SettingsResp> =>
   postJson<SettingsResp>("/api/settings", patch);
+
+/** `POST /api/alerts/test` - one test notification through the stored webhook. */
+export const testAlert = (): Promise<AlertTestResp> => postJson<AlertTestResp>("/api/alerts/test", {});
 
 export const runAction = (action: string, target?: string, extra?: Record<string, unknown>): Promise<ActionResp> =>
   postJson<ActionResp>("/api/action", { action, target: target ?? null, ...(extra ?? {}) });
@@ -396,9 +532,6 @@ export const fmtNum = (n: number | null | undefined, digits = 1): string =>
 
 export const fmtInt = (n: number | null | undefined): string =>
   n == null || !isFinite(n) ? "—" : Math.round(n).toLocaleString("en-US");
-
-export const fmtVnd = (n: number | null | undefined): string =>
-  n == null || !isFinite(n) ? "—" : `${Math.round(n).toLocaleString("en-US")} VND`;
 
 export const fmtKwh = (n: number | null | undefined, digits = 3): string =>
   n == null || !isFinite(n) ? "—" : `${n.toFixed(digits)} kWh`;
@@ -446,12 +579,161 @@ export function fmtAxisTime(ts: number, hours: number): string {
   return d.toLocaleString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
-// ---- VN electricity price model (mirrors calc_vnd() in the Rust backend) ----
+// ---- electricity price model (mirrors `calc_vnd()` in the Rust backend) ----
 
+/** Default 6-tier retail tariff in the backend's currency unit. */
 export const DEFAULT_TIERS = [1984, 2050, 2380, 2998, 3350, 3460];
 export const TIER_LABELS = ["1–50", "51–100", "101–200", "201–300", "301–400", "401+"];
 
-export function calcVnd(s: Settings, kwh: number): number {
+// ------------------------------------------------------------- currencies
+
+/** Currency of the active tariff (`settings.currency_*`). */
+export type Currency = { code: string; symbol: string; decimals: number };
+
+type CurrencySource = {
+  currency_code?: string | null;
+  currency_symbol?: string | null;
+  currency_decimals?: number | null;
+};
+
+/** Used until the backend reports a currency (plain numbers, two decimals). */
+export const FALLBACK_CURRENCY: Currency = { code: "", symbol: "", decimals: 2 };
+
+/** Pick the currency from any object carrying the three `currency_*` keys. */
+export function currencyOf(source: CurrencySource | null | undefined): Currency {
+  if (!source) return FALLBACK_CURRENCY;
+  const code = (source.currency_code ?? "").trim();
+  const symbol = (source.currency_symbol ?? "").trim();
+  const decimals = source.currency_decimals;
+  if (!code && !symbol) return FALLBACK_CURRENCY;
+  const digits = decimals == null || !isFinite(decimals) ? 2 : Math.min(4, Math.max(0, Math.round(decimals)));
+  return { code, symbol: symbol || code, decimals: digits };
+}
+
+/**
+ * Currency-aware money formatter.
+ *
+ * Alphabetic symbols are currency codes and read best as a suffix
+ * (`22,436 VND`), single-character symbols are prefixes (`$1.45`, `€2.10`).
+ */
+export function formatCost(amount: number | null | undefined, currency_symbol: string, currency_decimals: number): string {
+  if (amount == null || !isFinite(amount)) return "—";
+  const digits = currency_decimals == null || !isFinite(currency_decimals)
+    ? 2
+    : Math.min(4, Math.max(0, Math.round(currency_decimals)));
+  const text = Math.abs(amount).toLocaleString("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  const sign = amount < 0 ? "-" : "";
+  const unit = (currency_symbol ?? "").trim();
+  if (!unit) return `${sign}${text}`;
+  return /^[A-Za-z]{2,}$/.test(unit) ? `${sign}${text} ${unit}` : `${sign}${unit}${text}`;
+}
+
+/** `formatCost` bound to a currency bundle. */
+export const money = (amount: number | null | undefined, currency: Currency): string =>
+  formatCost(amount, currency.symbol, currency.decimals);
+
+/** Unrounded amount formatted with the currency's own precision. */
+export const moneyExact = (amount: number | null | undefined, currency: Currency): string =>
+  formatCost(amount, currency.symbol, Math.max(currency.decimals, 2));
+
+type PresetBundle = {
+  currency_code: string;
+  currency_symbol: string;
+  currency_decimals: number;
+  pricing_mode: "evn" | "fixed";
+  fixed_rate: number;
+  evn_vat_pct: number;
+  /** `undefined` keeps the tier list the operator already tuned. */
+  tiers?: number[];
+};
+
+/** Named tariff + currency bundles offered by the backend preset selector. */
+export type CurrencyPreset = { id: string; label: string; note: string; bundle: PresetBundle | null };
+
+/** Mirrors `preset_definition()` in the Rust backend. */
+export const CURRENCY_PRESETS: CurrencyPreset[] = [
+  {
+    id: "evn_vn",
+    label: "Vietnam EVN 6-Tier",
+    note: "6-tier progressive retail tariff + 8% VAT",
+    bundle: {
+      currency_code: "VND",
+      currency_symbol: "VND",
+      currency_decimals: 0,
+      pricing_mode: "evn",
+      fixed_rate: 3500,
+      evn_vat_pct: 8,
+      tiers: DEFAULT_TIERS,
+    },
+  },
+  {
+    id: "fixed_vn",
+    label: "Vietnam Rental (Fixed)",
+    note: "Flat per-kWh rate without VAT",
+    bundle: {
+      currency_code: "VND",
+      currency_symbol: "VND",
+      currency_decimals: 0,
+      pricing_mode: "fixed",
+      fixed_rate: 3500,
+      evn_vat_pct: 0,
+    },
+  },
+  {
+    id: "us_avg",
+    label: "US Average ($0.17)",
+    note: "Flat $0.17 /kWh, no VAT",
+    bundle: {
+      currency_code: "USD",
+      currency_symbol: "$",
+      currency_decimals: 2,
+      pricing_mode: "fixed",
+      fixed_rate: 0.17,
+      evn_vat_pct: 0,
+    },
+  },
+  {
+    id: "eu_avg",
+    label: "EU Average (€0.30)",
+    note: "Flat €0.30 /kWh, no VAT",
+    bundle: {
+      currency_code: "EUR",
+      currency_symbol: "€",
+      currency_decimals: 2,
+      pricing_mode: "fixed",
+      fixed_rate: 0.3,
+      evn_vat_pct: 0,
+    },
+  },
+  {
+    id: "uk_cap",
+    label: "UK Cap (£0.26)",
+    note: "Flat £0.26 /kWh, no VAT",
+    bundle: {
+      currency_code: "GBP",
+      currency_symbol: "£",
+      currency_decimals: 2,
+      pricing_mode: "fixed",
+      fixed_rate: 0.26,
+      evn_vat_pct: 0,
+    },
+  },
+  { id: "custom", label: "Custom", note: "Keep the numbers you already tuned", bundle: null },
+];
+
+export const presetById = (id: string): CurrencyPreset | undefined =>
+  CURRENCY_PRESETS.find((p) => p.id === id);
+
+// ---- active-currency cost maths -------------------------------------------
+
+/**
+ * Cost of `kwh` under the draft tariff, in the configured currency unit.
+ * Mirrors `calc_vnd()`; the field names are legacy, the values are generic.
+ */
+export function calcCost(s: Settings, kwh: number): number {
   if (!(kwh > 0)) return 0;
   if (s.pricing_mode === "fixed") return kwh * (s.fixed_rate_vnd || 0);
   let vat = (s.evn_vat_pct ?? 0) / 100;

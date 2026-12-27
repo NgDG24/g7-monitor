@@ -3,12 +3,19 @@
 //! One binary: axum HTTP server + sysfs/procfs collectors + SQLite history.
 //! Every value comes from the local machine; nothing is sent anywhere.
 
+// Test fixtures start from `AlertInput::default()` / `Settings::default()` and
+// override the one or two fields the case is about; a full struct literal would
+// spell out fields the test does not care about.
+#![cfg_attr(test, allow(clippy::field_reassign_with_default))]
+
 mod alerts;
 mod api;
 mod config;
 mod db;
 mod detect;
+mod docker;
 mod ioinfo;
+mod notify;
 mod pricing;
 mod settings;
 mod state;
@@ -149,7 +156,7 @@ fn power_loop(app: Arc<App>) {
 // ------------------------------------------------------------------ loops
 
 fn cpu_loop(app: Arc<App>) {
-    let mut prev = None;
+    let mut prev: Option<Vec<sysfs::CpuSample>> = None;
     loop {
         app.live_set("cpu", sysfs::collect_cpu_ram(&mut prev));
         app.live_set("uptime_sec", json!(sysfs::read_uptime()));
@@ -396,6 +403,7 @@ fn main() {
         live: RwLock::new(json!({})),
         pending_kwh: std::sync::Mutex::new(0.0),
         smart_cache: std::sync::Mutex::new(cache),
+        notifier: std::sync::Mutex::new(notify::Notifier::default()),
     });
 
     // ---- collectors (background threads, all non-blocking / fail-soft)
@@ -424,6 +432,13 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let bind = cfg.bind.clone();
+    // the Docker poller and the alert dispatcher need the async runtime
+    {
+        let a = app.clone();
+        let _docker_task = rt.spawn(async move { docker::monitor_loop(a).await });
+        let a = app.clone();
+        let _notify_task = rt.spawn(async move { notify::monitor_loop(a).await });
+    }
     rt.block_on(async move {
         let router = Router::new()
             .route("/api/stats", get(api::api_stats))
@@ -433,6 +448,7 @@ fn main() {
             .route("/api/export.csv", get(api::api_export_csv))
             .route("/api/settings", get(api::api_settings_get).post(api::api_settings))
             .route("/api/action", post(api::api_action))
+            .route("/api/alerts/test", post(api::api_alerts_test))
             .fallback(api::static_files)
             .with_state(app);
         let listener = match tokio::net::TcpListener::bind(&bind).await {

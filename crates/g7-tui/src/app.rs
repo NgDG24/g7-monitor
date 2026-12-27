@@ -1,11 +1,22 @@
 //! Interactive state, focused input modes, pricing math, and API side effects.
 
-use crate::api::{Client, Disk, Logs, Service, Settings, Stats};
+use crate::api::{Client, Container, Disk, DockerStats, Logs, Service, Settings, Stats};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
 
 pub const TAB_TITLES: [&str; 4] = ["Overview", "Hardware", "Processes & Services", "Energy & Billing"];
 pub const TOAST_SECS: u64 = 6;
+/// Currency + tariff bundles the `P` key cycles through (mirrors the monitor).
+pub const PRESETS: [&str; 5] = ["evn_vn", "fixed_vn", "us_avg", "eu_avg", "uk_cap"];
+
+/// Next preset in the server's list; an unknown (`custom`) name restarts at 1.
+pub fn next_preset(current: &str) -> &'static str {
+    let index = PRESETS
+        .iter()
+        .position(|preset| *preset == current.trim())
+        .map_or(0, |index| (index + 1) % PRESETS.len());
+    PRESETS[index]
+}
 
 pub fn tab_label(index: usize) -> String {
     format!("[{}] {}", index + 1, TAB_TITLES[index])
@@ -33,6 +44,8 @@ pub enum Pending {
     Reboot,
     Poweroff,
     Service { verb: &'static str, unit: String, label: String },
+    Kill { pid: i64, name: String },
+    Docker { verb: &'static str, id: String, name: String },
 }
 
 impl Pending {
@@ -42,6 +55,8 @@ impl Pending {
             Pending::Reboot => "REBOOT this machine?".to_string(),
             Pending::Poweroff => "POWER OFF this machine?".to_string(),
             Pending::Service { verb, unit, label } => format!("{verb} {label} ({unit})?"),
+            Pending::Kill { pid, name } => format!("Send SIGTERM to {name} (PID {pid})?"),
+            Pending::Docker { verb, name, .. } => format!("docker {verb} {name}?"),
         }
     }
 
@@ -51,7 +66,37 @@ impl Pending {
             Pending::Reboot => "All remote sessions and shared files will be disconnected.",
             Pending::Poweroff => "The machine must be switched on locally after shutting down.",
             Pending::Service { .. } => "The service may be unavailable for a few seconds.",
+            Pending::Kill { .. } => "The process receives SIGTERM and may exit immediately.",
+            Pending::Docker { .. } => "The container restarts or stops; its clients are disconnected.",
         }
+    }
+}
+
+/// Which list the bottom pane of tab 3 shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BottomView {
+    #[default]
+    Services,
+    Docker,
+}
+
+/// Currency of the cost figures, straight from `/api/stats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Currency {
+    pub code: String,
+    pub symbol: String,
+    pub decimals: u32,
+}
+
+impl Default for Currency {
+    fn default() -> Self {
+        Self { code: String::new(), symbol: String::new(), decimals: 2 }
+    }
+}
+
+impl Currency {
+    pub fn money(&self, value: f64) -> String {
+        money(value, &self.symbol, self.decimals)
     }
 }
 
@@ -90,6 +135,8 @@ pub struct App {
     pub proc_sel: usize,
     pub sort: SortKey,
     pub svc_sel: usize,
+    pub docker_sel: usize,
+    pub bottom_view: BottomView,
 }
 
 impl App {
@@ -115,6 +162,8 @@ impl App {
             proc_sel: 0,
             sort: SortKey::Cpu,
             svc_sel: 0,
+            docker_sel: 0,
+            bottom_view: BottomView::Services,
         }
     }
 
@@ -124,7 +173,7 @@ impl App {
         if self.paused {
             return false;
         }
-        self.last_fetch.map_or(true, |t| t.elapsed() >= Duration::from_secs(self.interval))
+        self.last_fetch.is_none_or(|t| t.elapsed() >= Duration::from_secs(self.interval))
     }
 
     /// Pull every read-only endpoint, retaining the last good payload on errors.
@@ -152,6 +201,12 @@ impl App {
 
     pub fn toast(&mut self, msg: impl Into<String>, bad: bool) {
         self.toast = Some(Toast { msg: msg.into(), bad, at: Instant::now() });
+    }
+
+    /// Message of the toast still on screen, if any.
+    #[cfg(test)]
+    pub fn toast_message(&self) -> Option<String> {
+        self.active_toast().map(|toast| toast.msg.clone())
     }
 
     pub fn active_toast(&self) -> Option<&Toast> {
@@ -186,6 +241,103 @@ impl App {
 
     pub fn selected_service(&self) -> Option<Service> {
         self.services().into_iter().nth(self.svc_sel)
+    }
+
+    /// Docker overview when the host actually runs a reachable Docker socket.
+    pub fn docker(&self) -> Option<&DockerStats> {
+        self.stats.as_ref().map(|stats| &stats.docker).filter(|docker| docker.available)
+    }
+
+    /// True only when tab 3 can offer the alternate container list.
+    pub fn docker_visible(&self) -> bool {
+        self.docker().is_some_and(|docker| !docker.containers.is_empty())
+    }
+
+    pub fn containers(&self) -> Vec<Container> {
+        self.docker().map(|docker| docker.containers.clone()).unwrap_or_default()
+    }
+
+    pub fn selected_container(&self) -> Option<Container> {
+        self.containers().into_iter().nth(self.docker_sel)
+    }
+
+    /// Bottom-pane list actually rendered: Docker only when it is available.
+    pub fn bottom_view(&self) -> BottomView {
+        if self.bottom_view == BottomView::Docker && self.docker_visible() {
+            BottomView::Docker
+        } else {
+            BottomView::Services
+        }
+    }
+
+    pub fn selected_process(&self) -> Option<crate::api::Proc> {
+        self.sorted_procs().into_iter().nth(self.proc_sel)
+    }
+
+    // Currency aware formatting.
+
+    pub fn currency(&self) -> Currency {
+        let Some(stats) = &self.stats else { return Currency::default() };
+        let decimals = stats.currency_decimals.max(stats.energy.currency_decimals);
+        let symbol = if stats.currency_symbol.trim().is_empty() {
+            stats.energy.currency_symbol.clone()
+        } else {
+            stats.currency_symbol.clone()
+        };
+        let code = if stats.currency_code.trim().is_empty() {
+            stats.energy.currency_code.clone()
+        } else {
+            stats.currency_code.clone()
+        };
+        Currency {
+            code,
+            symbol,
+            // A missing currency block (older monitor) still prints two decimals.
+            decimals: if stats.currency_code.trim().is_empty() { 2 } else { decimals },
+        }
+    }
+
+    pub fn money(&self, value: f64) -> String {
+        self.currency().money(value)
+    }
+
+    /// Registered alert thresholds, e.g. `CPU 80 °C | GPU 80 °C | Disk 85%`.
+    pub fn threshold_line(&self) -> String {
+        let Some(stats) = &self.stats else { return "thresholds unknown".into() };
+        let settings = &stats.settings;
+        format!(
+            "CPU {:.0} C | GPU {:.0} C | Disk {:.0}%",
+            settings.alert_cpu_temp_c, settings.alert_gpu_temp_c, settings.alert_disk_pct
+        )
+    }
+
+    /// `Webhooks: ON (discord)` / `OFF`, plus the last delivery result.
+    pub fn webhook_line(&self) -> String {
+        let Some(stats) = &self.stats else { return "Webhooks: unknown".into() };
+        // `settings.webhook_type` is the configured provider; the top-level copy
+        // is a compatibility mirror and can lag behind or be empty.
+        let configured = stats.settings.webhook_type.trim();
+        let channel = if !configured.is_empty() {
+            configured
+        } else if !stats.webhook_type.trim().is_empty() {
+            stats.webhook_type.trim()
+        } else {
+            "generic"
+        };
+        let state = if stats.webhook_enabled && stats.webhook_configured {
+            format!("ON ({channel})")
+        } else if stats.webhook_configured {
+            format!("CONFIGURED ({channel}, disabled)")
+        } else {
+            format!("OFF ({channel}, no URL)")
+        };
+        match &stats.last_notification {
+            Some(last) => {
+                let verdict = if last.ok { "ok" } else { "failed" };
+                format!("Webhooks: {state} | last {verdict}: {}", truncate_text(&last.message, 46))
+            }
+            None => format!("Webhooks: {state} | no delivery yet"),
+        }
     }
 
     pub fn sorted_procs(&self) -> Vec<crate::api::Proc> {
@@ -246,7 +398,7 @@ impl App {
 
     // Pricing calculations mirror the monitor.
 
-    pub fn calc_vnd(settings: &Settings, kwh: f64) -> f64 {
+    pub fn calc_cost(settings: &Settings, kwh: f64) -> f64 {
         if kwh <= 0.0 {
             return 0.0;
         }
@@ -283,31 +435,31 @@ impl App {
     }
 
     pub fn marginal_rate(settings: &Settings) -> f64 {
-        Self::calc_vnd(settings, 1.0)
+        Self::calc_cost(settings, 1.0)
     }
 
     pub fn extra_kwh_month(&self) -> f64 {
         self.extra_w as f64 * 24.0 * 30.0 / 1000.0
     }
 
-    pub fn extra_vnd_month(&self) -> f64 {
+    pub fn extra_cost_month(&self) -> f64 {
         let Some(stats) = &self.stats else { return 0.0 };
         let base = if stats.energy.proj_month_kwh > 0.0 {
             stats.energy.proj_month_kwh
         } else {
             stats.energy.proj30_kwh
         };
-        Self::calc_vnd(&stats.settings, base + self.extra_kwh_month()) - Self::calc_vnd(&stats.settings, base)
+        Self::calc_cost(&stats.settings, base + self.extra_kwh_month()) - Self::calc_cost(&stats.settings, base)
     }
 
-    pub fn projected_month_vnd(&self) -> f64 {
+    pub fn projected_month_cost(&self) -> f64 {
         let Some(stats) = &self.stats else { return 0.0 };
         let base = if stats.energy.proj_month_kwh > 0.0 {
             stats.energy.proj_month_kwh
         } else {
             stats.energy.proj30_kwh
         };
-        Self::calc_vnd(&stats.settings, base + self.extra_kwh_month())
+        Self::calc_cost(&stats.settings, base + self.extra_kwh_month())
     }
 
     // Mutations.
@@ -341,6 +493,8 @@ impl App {
             Pending::Reboot => self.client.action("reboot", None),
             Pending::Poweroff => self.client.action("poweroff", None),
             Pending::Service { verb, unit, .. } => self.client.action(&format!("service_{verb}"), Some(unit)),
+            Pending::Kill { pid, .. } => self.client.action("process_kill", Some(&pid.to_string())),
+            Pending::Docker { verb, id, .. } => self.client.action(&format!("docker_{verb}"), Some(id)),
         };
         let bad = matches!(&result, Ok(reply) if !reply.ok) || result.is_err();
         let message = match result {
@@ -362,6 +516,16 @@ impl App {
     }
 
     pub fn open_logs(&mut self) {
+        if self.bottom_view() == BottomView::Docker {
+            let Some(container) = self.selected_container() else {
+                self.toast("No container selected", true);
+                return;
+            };
+            let target = container.log_target();
+            self.logs = Some(LogView { service: target, lines: vec!["Loading logs...".into()], scroll: 0 });
+            self.refresh_logs();
+            return;
+        }
         let Some(service) = self.selected_service() else {
             self.toast("No service selected", true);
             return;
@@ -402,6 +566,8 @@ impl App {
         self.svc_sel = if service_count == 0 { 0 } else { self.svc_sel.min(service_count - 1) };
         let process_count = self.procs_visible();
         self.proc_sel = if process_count == 0 { 0 } else { self.proc_sel.min(process_count - 1) };
+        let container_count = self.containers().len();
+        self.docker_sel = if container_count == 0 { 0 } else { self.docker_sel.min(container_count - 1) };
     }
 
     fn scroll_processes(&mut self, down: bool, amount: usize) {
@@ -582,6 +748,98 @@ impl App {
         }
     }
 
+    /// `v` flips the bottom pane between services and containers.
+    pub fn toggle_bottom_view(&mut self) {
+        if !self.docker_visible() {
+            let reason = self
+                .stats
+                .as_ref()
+                .map(|stats| stats.docker.reason.trim().to_string())
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or_else(|| "no containers reported".into());
+            self.toast(format!("Docker monitoring unavailable: {reason}"), true);
+            return;
+        }
+        self.bottom_view = match self.bottom_view() {
+            BottomView::Services => BottomView::Docker,
+            BottomView::Docker => BottomView::Services,
+        };
+        self.toast(
+            match self.bottom_view() {
+                BottomView::Docker => "Bottom pane: Docker containers",
+                BottomView::Services => "Bottom pane: systemd services",
+            },
+            false,
+        );
+    }
+
+    fn move_bottom(&mut self, down: bool) {
+        if self.bottom_view() == BottomView::Docker {
+            let count = self.containers().len();
+            self.docker_sel = if down {
+                (self.docker_sel + 1).min(count.saturating_sub(1))
+            } else {
+                self.docker_sel.saturating_sub(1)
+            };
+            return;
+        }
+        let count = self.services().len();
+        self.svc_sel = if down {
+            (self.svc_sel + 1).min(count.saturating_sub(1))
+        } else {
+            self.svc_sel.saturating_sub(1)
+        };
+    }
+
+    fn request_bottom_action(&mut self, verb: &'static str) {
+        if self.bottom_view() != BottomView::Docker {
+            self.request_service_action(verb);
+            return;
+        }
+        let Some(container) = self.selected_container() else {
+            self.toast("No container selected", true);
+            return;
+        };
+        let id = container.short_id().to_string();
+        self.confirm = Some(Pending::Docker { verb, id, name: container.name });
+    }
+
+    /// `K` asks for confirmation before sending SIGTERM to the selected process.
+    pub fn request_kill(&mut self) {
+        let Some(process) = self.selected_process() else {
+            self.toast("No process selected", true);
+            return;
+        };
+        if process.pid <= 1 {
+            self.toast(format!("Refusing to signal PID {}", process.pid), true);
+            return;
+        }
+        self.confirm = Some(Pending::Kill { pid: process.pid, name: process.name });
+    }
+
+    /// `P` on tab 4: rotate the currency + tariff preset and persist it.
+    pub fn cycle_preset(&mut self) {
+        let current = self.stats.as_ref().map(|stats| stats.settings.preset.clone()).unwrap_or_default();
+        let next = next_preset(&current);
+        self.save_settings(serde_json::json!({ "preset": next }));
+    }
+
+    /// `W` on tab 4: deliver one test notification.
+    pub fn test_webhook(&mut self) {
+        match self.client.alerts_test() {
+            Ok(mut reply) => {
+                if let Some(stats) = &mut self.stats {
+                    if let Some(last) = reply.last_notification.take() {
+                        stats.last_notification = Some(last);
+                    }
+                }
+                self.toast(reply.summary(), !reply.ok);
+            }
+            Err(error) => self.toast(format!("Webhook test failed: {error}"), true),
+        }
+        self.last_fetch = None;
+    }
+
     fn keys_processes(&mut self, code: KeyCode) {
         match code {
             KeyCode::Up => self.scroll_processes(false, 1),
@@ -594,14 +852,14 @@ impl App {
             }
             KeyCode::Char('c') => self.sort = SortKey::Cpu,
             KeyCode::Char('g') => self.sort = SortKey::Mem,
-            KeyCode::Left | KeyCode::Char('k') => self.svc_sel = self.svc_sel.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('j') => {
-                self.svc_sel = (self.svc_sel + 1).min(self.services().len().saturating_sub(1));
-            }
+            KeyCode::Left | KeyCode::Char('k') => self.move_bottom(false),
+            KeyCode::Right | KeyCode::Char('j') => self.move_bottom(true),
             KeyCode::Char('l') => self.open_logs(),
-            KeyCode::Enter | KeyCode::Char('x') => self.request_service_action("restart"),
-            KeyCode::Char('u') => self.request_service_action("start"),
-            KeyCode::Char('d') => self.request_service_action("stop"),
+            KeyCode::Char('v') => self.toggle_bottom_view(),
+            KeyCode::Char('K') => self.request_kill(),
+            KeyCode::Enter | KeyCode::Char('x') => self.request_bottom_action("restart"),
+            KeyCode::Char('u') => self.request_bottom_action("start"),
+            KeyCode::Char('d') => self.request_bottom_action("stop"),
             KeyCode::Char('R') => self.confirm = Some(Pending::Reboot),
             KeyCode::Char('P') => self.confirm = Some(Pending::Poweroff),
             _ => {}
@@ -614,6 +872,8 @@ impl App {
                 let current = self.stats.as_ref().map(|s| s.settings.pricing_mode.clone()).unwrap_or_default();
                 self.save_settings(serde_json::json!({ "pricing_mode": if current == "evn" { "fixed" } else { "evn" } }));
             }
+            KeyCode::Char('P') | KeyCode::Char('c') => self.cycle_preset(),
+            KeyCode::Char('W') => self.test_webhook(),
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.extra_w = (self.extra_w + 5).min(100);
                 self.toast(format!("Simulated load: +{} W", self.extra_w), false);
@@ -623,14 +883,25 @@ impl App {
                 self.toast(format!("Simulated load: +{} W", self.extra_w), false);
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
+                let decimals = self.currency().decimals;
                 let Some(settings) = self.stats.as_ref().map(|s| s.settings.clone()) else { return };
                 let forward = code == KeyCode::Char('t');
                 if settings.pricing_mode == "fixed" {
-                    let rate = if forward {
-                        (settings.fixed_rate_vnd + 500.0).min(100_000.0)
-                    } else {
-                        (settings.fixed_rate_vnd - 500.0).max(0.0)
-                    };
+                    // Step on the currency's own grid: +/-500 VND is one click,
+                    // but USD/EUR/GBP need +/-0.01 or the rate never moves.
+                    let current = if settings.fixed_rate_vnd > 0.0 { settings.fixed_rate_vnd } else { settings.fixed_rate };
+                    let dir = if forward { 1.0 } else { -1.0 };
+                    let rate = fixed_rate_apply(current, dir, decimals);
+                    let label = fixed_rate_step(decimals);
+                    self.toast(
+                        format!(
+                            "Fixed rate: {} ({} {})",
+                            self.money(rate),
+                            if forward { "+" } else { "-" },
+                            self.money(label)
+                        ),
+                        false,
+                    );
                     self.save_settings(serde_json::json!({ "fixed_rate_vnd": rate }));
                 } else {
                     let current = settings.evn_marginal_tier.clamp(1, 6);
@@ -667,6 +938,16 @@ impl App {
             fmt_duration(stats.uptime_sec.unwrap_or(0.0))
         ));
         out.push_str(&format!("CPU MODEL {}\n", if stats.cpu.model.is_empty() { "unknown" } else { &stats.cpu.model }));
+        if !stats.cpu.cores.is_empty() {
+            let cores: Vec<String> = stats
+                .cpu
+                .cores
+                .iter()
+                .enumerate()
+                .map(|(index, pct)| format!("C{index} {pct:.0}%"))
+                .collect();
+            out.push_str(&format!("CORES  {}\n", cores.join(" ")));
+        }
         out.push_str(&format!(
             "POWER  {} W wall | CPU {} W | RAM {} W | platform {} W | adapter x{}\n",
             fmt1(stats.power.wall_w),
@@ -685,16 +966,58 @@ impl App {
             fmt_mb(stats.gpu.mem_used_mb),
             fmt_mb(stats.gpu.mem_total_mb)
         ));
+        let currency = Currency {
+            code: stats.currency_code.clone(),
+            symbol: stats.currency_symbol.clone(),
+            decimals: stats.currency_decimals,
+        };
+        let cost = |value: f64| currency.money(value);
         out.push_str(&format!(
             "ENERGY today {} kWh / {} | month {} kWh / {} | 30 days {} kWh / {}\n",
             fmt3(Some(stats.energy.today_kwh)),
-            vnd(stats.energy.today_vnd),
+            cost(stats.energy.today_cost),
             fmt3(Some(stats.energy.month_kwh)),
-            vnd(stats.energy.month_vnd),
+            cost(stats.energy.month_cost),
             fmt3(Some(stats.energy.proj30_kwh)),
-            vnd(stats.energy.proj30_vnd)
+            cost(stats.energy.projected_30d_cost)
         ));
         out.push_str(&format!("RATE   {}\n", stats.energy.rate_desc));
+        out.push_str(&format!("PRESET {} | currency {}\n", stats.settings.preset, stats.currency_code));
+        let thresholds = format!(
+            "CPU {:.0} C / GPU {:.0} C / Disk {:.0}%",
+            stats.settings.alert_cpu_temp_c, stats.settings.alert_gpu_temp_c, stats.settings.alert_disk_pct
+        );
+        let delivery = match &stats.last_notification {
+            Some(last) => format!(
+                "last {}: {}",
+                if last.ok { "ok" } else { "failed" },
+                truncate_text(&last.message, 70)
+            ),
+            None => "no delivery yet".to_string(),
+        };
+        out.push_str(&format!(
+            "WEBHOOK {} | thresholds {thresholds} | {delivery}\n",
+            if stats.webhook_enabled && stats.webhook_configured { "ON" } else { "OFF" },
+        ));
+        if stats.docker.available {
+            let names: Vec<String> = stats
+                .docker
+                .containers
+                .iter()
+                .map(|container| format!("{}={}", container.name, container.state))
+                .collect();
+            out.push_str(&format!(
+                "DOCKER {}/{} running | {}\n",
+                stats.docker.running,
+                stats.docker.count,
+                if names.is_empty() { "no containers".to_string() } else { names.join(" ") }
+            ));
+        } else {
+            out.push_str(&format!(
+                "DOCKER unavailable | {}\n",
+                if stats.docker.reason.trim().is_empty() { "no socket" } else { stats.docker.reason.trim() }
+            ));
+        }
         for disk in &stats.disks {
             out.push_str(&format!(
                 "DISK   {} {}% | {} | {} | {} h\n",
@@ -731,6 +1054,25 @@ impl App {
         out.push_str(&format!("SERVICES {}\n", services.join(" ")));
         Ok(out)
     }
+}
+
+/// Fixed-rate step size for a currency, on its own decimal grid.
+pub fn fixed_rate_step(decimals: u32) -> f64 {
+    match decimals {
+        0 => 500.0,
+        1 => 0.1,
+        _ => 0.01,
+    }
+}
+
+/// Clamp and snap a fixed rate to the step grid of `decimals`.
+pub fn fixed_rate_apply(current: f64, direction: f64, decimals: u32) -> f64 {
+    let step = fixed_rate_step(decimals);
+    // Whole-unit (VND-style) rates are large, decimal ones are fractions.
+    let ceiling = if decimals == 0 { 100_000.0 } else { 1_000.0 };
+    let next = (current + direction * step).clamp(0.0, ceiling);
+    let factor = 10f64.powi(decimals.min(6) as i32);
+    (next * factor).round() / factor
 }
 
 pub fn platform_base_step(current: f64, direction: f64) -> f64 {
@@ -776,6 +1118,7 @@ pub fn mbps(value: Option<f64>) -> String {
     value.map_or_else(|| "- Mbps".into(), |number| format!("{:.3} Mbps", number * 8.0 / 1_000_000.0))
 }
 
+#[cfg(test)]
 pub fn dots(value: f64) -> String {
     let negative = value < 0.0;
     let digits = (value.abs().round() as u64).to_string();
@@ -789,8 +1132,62 @@ pub fn dots(value: f64) -> String {
     if negative { format!("-{out}") } else { out }
 }
 
-pub fn vnd(value: f64) -> String {
-    format!("{} VND", dots(value))
+/// Round to `decimals` places the same way the monitor does.
+pub fn round_money(amount: f64, decimals: u32) -> f64 {
+    if !amount.is_finite() {
+        return 0.0;
+    }
+    let factor = 10f64.powi(decimals.min(4) as i32);
+    (amount * factor).round() / factor
+}
+
+/// Format money exactly like `g7-monitor`'s `format_money`.
+///
+/// A symbol made only of ASCII letters/digits (`VND`, `USD`) is printed after
+/// the amount, anything else (`$`, `\u{20ac}`, `\u{00a3}`) before it.
+pub fn money(amount: f64, symbol: &str, decimals: u32) -> String {
+    let decimals = decimals.min(4);
+    let rounded = round_money(amount, decimals);
+    let negative = rounded < 0.0;
+    let text = format!("{:.*}", decimals as usize, rounded.abs());
+    let (integer, fraction) = match text.split_once('.') {
+        Some((int_part, frac_part)) => (int_part.to_string(), Some(frac_part.to_string())),
+        None => (text, None),
+    };
+    let mut grouped = String::new();
+    for (index, character) in integer.chars().enumerate() {
+        if index > 0 && (integer.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(character);
+    }
+    if let Some(fraction) = fraction {
+        grouped.push('.');
+        grouped.push_str(&fraction);
+    }
+    let symbol = symbol.trim();
+    let body = if symbol.is_empty() {
+        grouped
+    } else if symbol.chars().all(|character| character.is_ascii_alphanumeric()) {
+        format!("{grouped} {symbol}")
+    } else {
+        format!("{symbol}{grouped}")
+    };
+    if negative {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+pub fn truncate_text(text: &str, maximum: usize) -> String {
+    let clean = text.replace(['\n', '\r'], " ");
+    if clean.chars().count() <= maximum {
+        return clean;
+    }
+    let mut out: String = clean.chars().take(maximum.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
 }
 
 pub fn fmt_duration(secs: f64) -> String {
@@ -839,6 +1236,15 @@ mod tests {
             evn_tiers_vnd: vec![1984.0, 2050.0, 2380.0, 2998.0, 3350.0, 3460.0],
             adapter_factor: 1.15,
             platform_base_w: 6.0,
+            preset: "evn_vn".into(),
+            currency_code: "VND".into(),
+            currency_symbol: "VND".into(),
+            fixed_rate: 3500.0,
+            alert_cpu_temp_c: 80.0,
+            alert_gpu_temp_c: 80.0,
+            alert_disk_pct: 85.0,
+            alert_cooldown_mins: 15,
+            ..Settings::default()
         }
     }
 
@@ -864,18 +1270,18 @@ mod tests {
         let mut progressive = settings.clone();
         progressive.evn_mode = "progressive".into();
         let expected = (50.0 * 1984.0 + 50.0 * 2050.0) * 1.08;
-        assert!((App::calc_vnd(&progressive, 100.0) - expected).abs() < 1e-6);
+        assert!((App::calc_cost(&progressive, 100.0) - expected).abs() < 1e-6);
         let breakdown = App::evn_breakdown(&progressive, 500.0);
         assert_eq!(breakdown.len(), 6);
         assert_eq!(breakdown[5].1, 100.0);
-        assert_eq!(App::calc_vnd(&settings, 0.0), 0.0);
+        assert_eq!(App::calc_cost(&settings, 0.0), 0.0);
     }
 
     #[test]
     fn fixed_rate_has_no_vat() {
         let mut settings = settings();
         settings.pricing_mode = "fixed".into();
-        assert_eq!(App::calc_vnd(&settings, 10.0), 35_000.0);
+        assert_eq!(App::calc_cost(&settings, 10.0), 35_000.0);
     }
 
     #[test]
@@ -884,6 +1290,71 @@ mod tests {
         assert_eq!(platform_base_step(6.0, -1.0), 5.5);
         assert_eq!(platform_base_step(50.0, 1.0), 50.0);
         assert_eq!(platform_base_step(0.0, -1.0), 0.0);
+    }
+
+    /// The fixture stats, switched to a USD tariff (2 decimals, `$` prefix).
+    fn usd_app() -> App {
+        let mut app = fixture_app();
+        let stats = app.stats.as_mut().unwrap();
+        stats.currency_code = "USD".into();
+        stats.currency_symbol = "$".into();
+        stats.currency_decimals = 2;
+        stats.energy.currency_code = "USD".into();
+        stats.energy.currency_symbol = "$".into();
+        stats.energy.currency_decimals = 2;
+        app
+    }
+
+    #[test]
+    fn daily_costs_keep_their_cents_in_usd() {
+        let mut app = usd_app();
+        app.hist = Some(serde_json::from_str(crate::api::fixtures::USD_HISTORY_FIXTURE).unwrap());
+        let daily = app.hist.as_ref().unwrap().daily.clone();
+        assert_eq!(app.money(daily[0].cost_value()), "$0.06");
+        assert_eq!(app.money(daily[1].cost_value()), "$0.11");
+        // The legacy path is what produced `$0.00`: prove it and then ignore it.
+        assert_eq!(app.money(daily[0].vnd), "$0.00");
+    }
+
+    #[test]
+    fn webhook_line_uses_the_configured_provider() {
+        let mut app = fixture_app();
+        {
+            let stats = app.stats.as_mut().unwrap();
+            stats.settings.webhook_type = "discord".into();
+            stats.webhook_type = "generic".into();
+        }
+        // settings wins over the top-level mirror
+        assert!(app.webhook_line().starts_with("Webhooks: OFF (discord"), "{}", app.webhook_line());
+        // an empty settings value falls back to the mirror ...
+        {
+            let stats = app.stats.as_mut().unwrap();
+            stats.settings.webhook_type.clear();
+            stats.webhook_type = "telegram".into();
+        }
+        assert!(app.webhook_line().starts_with("Webhooks: OFF (telegram"));
+        // ... and both empty still reads sensibly.
+        app.stats.as_mut().unwrap().webhook_type.clear();
+        assert!(app.webhook_line().starts_with("Webhooks: OFF (generic"));
+    }
+
+    #[test]
+    fn fixed_rate_keys_step_on_the_currency_grid() {
+        // VND (0 decimals): one press is 500 VND.
+        assert_eq!(fixed_rate_step(0), 500.0);
+        assert_eq!(fixed_rate_apply(3500.0, 1.0, 0), 4000.0);
+        assert_eq!(fixed_rate_apply(3500.0, -1.0, 0), 3000.0);
+        assert_eq!(fixed_rate_apply(0.0, -1.0, 0), 0.0);
+        // USD/EUR/GBP (2 decimals): one press moves a cent, `$0.17 -> $0.18`.
+        assert_eq!(fixed_rate_step(2), 0.01);
+        assert_eq!(fixed_rate_apply(0.17, 1.0, 2), 0.18);
+        assert_eq!(fixed_rate_apply(0.17, -1.0, 2), 0.16);
+        assert_eq!(fixed_rate_step(1), 0.1);
+        assert_eq!(fixed_rate_apply(0.3, 1.0, 1), 0.4);
+        let usd = Currency { code: "USD".into(), symbol: "$".into(), decimals: 2 };
+        assert_eq!(usd.money(fixed_rate_apply(0.17, 1.0, 2)), "$0.18");
+        let vnd = Currency { code: "VND".into(), symbol: "VND".into(), decimals: 0 };
+        assert_eq!(vnd.money(fixed_rate_apply(3500.0, 1.0, 0)), "4,000 VND");
     }
 
     #[test]
@@ -895,7 +1366,7 @@ mod tests {
         }
         assert_eq!(app.extra_w, 100);
         assert!((app.extra_kwh_month() - 72.0).abs() < 1e-9);
-        assert!(app.extra_vnd_month() > 0.0);
+        assert!(app.extra_cost_month() > 0.0);
         for _ in 0..30 {
             app.on_key(key(KeyCode::Char('-')));
         }

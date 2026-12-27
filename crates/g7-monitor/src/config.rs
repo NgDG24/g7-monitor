@@ -254,7 +254,7 @@ impl Config {
     pub fn is_protected(&self, unit: &str) -> bool {
         let lower = unit.trim().to_ascii_lowercase();
         let protected = self.protected_units();
-        if protected.iter().any(|u| *u == lower) {
+        if protected.contains(&lower) {
             return true;
         }
         // `ssh` also protects `ssh.service`; `foo.service` also protects `foo`.

@@ -20,6 +20,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  Boxes,
   ClipboardCopy,
   FileText,
   Play,
@@ -31,9 +32,10 @@ import {
   Shield,
   Square,
 } from "lucide-react";
-import { getLogs, getProcesses, type Logs, type Proc, type Service, type Stats } from "./api";
+import { getLogs, getProcesses, type DockerContainer, type Logs, type Proc, type Service, type Stats } from "./api";
 import { useModalGuard } from "./widgets";
 import ConfirmDialog from "./Confirm";
+import AlertSettings from "./AlertSettings";
 import { Modal } from "@openuidev/react-ui/Modal";
 
 type Props = {
@@ -43,13 +45,74 @@ type Props = {
   notify: (kind: "success" | "danger" | "info" | "warning", text: string) => void;
   rateMs: number;
   paused: boolean;
+  onRefresh: () => void;
 };
 
 type SortKey = "cpu" | "mem";
 
-type Pending = { verb: "service_start" | "service_stop" | "service_restart"; unit: string; label: string } | null;
+type Pending =
+  | { kind: "service"; verb: "service_start" | "service_stop" | "service_restart"; unit: string; label: string }
+  | { kind: "process"; pid: number; name: string; user: string }
+  | { kind: "docker"; verb: "docker_start" | "docker_stop" | "docker_restart"; id: string; name: string }
+  | null;
 
 const LOG_LINES = [50, 100, 200];
+
+/// Confirmation copy for the three destructive kinds of pending action.
+function pendingTitle(p: Pending): string {
+  if (!p) return "";
+  if (p.kind === "process") return `Send SIGTERM to ${p.name} (PID ${p.pid})?`;
+  if (p.kind === "docker") {
+    const verb = p.verb === "docker_start" ? "Start" : p.verb === "docker_stop" ? "Stop" : "Restart";
+    return `${verb} container ${p.name}?`;
+  }
+  const verb = p.verb === "service_start" ? "Start" : p.verb === "service_stop" ? "Stop" : "Restart";
+  return `${verb} ${p.label}?`;
+}
+
+function pendingBody(p: Pending) {
+  if (!p) return null;
+  if (p.kind === "process") {
+    return (
+      <>
+        The backend sends <span className="mono">SIGTERM</span> to PID <span className="mono">{p.pid}</span> (
+        <span className="mono">{p.name}</span>, user <span className="mono">{p.user}</span>). Protected system processes
+        are refused with a 403.
+      </>
+    );
+  }
+  if (p.kind === "docker") {
+    return (
+      <>
+        Action <span className="mono">{p.verb}</span> on container <span className="mono">{p.name}</span> (
+        <span className="mono">{p.id.slice(0, 12)}</span>). Dependent services inside the container stop responding
+        while it restarts.
+      </>
+    );
+  }
+  return (
+    <>
+      Action <span className="mono">{p.verb}</span> on unit <span className="mono">{p.unit}</span>. The service is
+      unavailable for a few seconds and dependent clients may need to retry.
+    </>
+  );
+}
+
+function pendingConfirmLabel(p: Pending): string {
+  if (!p) return "Confirm";
+  if (p.kind === "process") return "Send SIGTERM";
+  if (p.kind === "docker") {
+    return p.verb === "docker_start" ? "Start container" : p.verb === "docker_stop" ? "Stop container" : "Restart container";
+  }
+  return p.verb === "service_start" ? "Start service" : p.verb === "service_stop" ? "Stop service" : "Restart service";
+}
+
+function pendingDanger(p: Pending): boolean {
+  if (!p) return false;
+  if (p.kind === "process") return true;
+  if (p.kind === "docker") return p.verb !== "docker_start";
+  return p.verb === "service_stop";
+}
 
 function LogsDrawer({
   unit,
@@ -89,6 +152,10 @@ function LogsDrawer({
     void load();
   }, [load]);
 
+  /** Effective log target: the backend echoes `unit`, fall back to the request. */
+  const target = data?.unit ?? unit;
+  const isDocker = target.startsWith("docker:") || unit.startsWith("docker:");
+
   const copy = async () => {
     const text = (data?.lines ?? []).join("\n");
     try {
@@ -124,14 +191,22 @@ function LogsDrawer({
           {data?.lines?.length ? data.lines.join("\n") : loading ? "Loading…" : "No log lines returned."}
         </pre>
         <div className="small muted">
-          journalctl -u <span className="mono">{data?.unit ?? unit}</span> -n {data?.requested_lines ?? lines} --no-pager
+          {isDocker ? (
+            <>
+              docker logs --tail {data?.requested_lines ?? lines} <span className="mono">{target.replace(/^docker:/, "").slice(0, 12)}</span>
+            </>
+          ) : (
+            <>
+              journalctl -u <span className="mono">{data?.unit ?? unit}</span> -n {data?.requested_lines ?? lines} --no-pager
+            </>
+          )}
         </div>
       </div>
     </Modal>
   );
 }
 
-export default function Processes({ stats, onAction, busy, notify, rateMs, paused }: Props) {
+export default function Processes({ stats, onAction, busy, notify, rateMs, paused, onRefresh }: Props) {
   const [procs, setProcs] = useState<Proc[]>([]);
   const [procErr, setProcErr] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -175,6 +250,8 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
   const services: Service[] = stats?.services ?? [];
   const monitor = "g7-monitor";
   const maxLines = stats?.meta?.max_log_lines ?? 200;
+  const docker = stats?.docker ?? null;
+  const containers: DockerContainer[] = docker?.containers ?? [];
 
   return (
     <div className="stack">
@@ -216,6 +293,7 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
                   <TableHead>User</TableHead>
                   <TableHead align="right">CPU %</TableHead>
                   <TableHead align="right">RAM MB</TableHead>
+                  <TableHead align="right">Control</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -230,11 +308,23 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
                     <TableCell align="right" className="mono">
                       {p.mem_mb.toFixed(1)}
                     </TableCell>
+                    <TableCell align="right">
+                      <Button
+                        size="extra-small"
+                        variant="secondary"
+                        buttonType="destructive"
+                        iconLeft={<Square size={12} />}
+                        disabled={busy}
+                        onClick={() => setPending({ kind: "process", pid: p.pid, name: p.name, user: p.user })}
+                      >
+                        Stop
+                      </Button>
+                    </TableCell>
                   </TableRow>
                 ))}
                 {rows.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={5} className="muted small">
+                    <TableCell colSpan={6} className="muted small">
                       No process matches this filter.
                     </TableCell>
                   </TableRow>
@@ -304,7 +394,7 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
                                 variant="secondary"
                                 iconLeft={<Play size={12} />}
                                 disabled={busy || s.active}
-                                onClick={() => setPending({ verb: "service_start", unit: s.unit, label: s.label })}
+                                onClick={() => setPending({ kind: "service", verb: "service_start", unit: s.unit, label: s.label })}
                               >
                                 Start
                               </Button>
@@ -314,7 +404,7 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
                                 buttonType="destructive"
                                 iconLeft={<Square size={12} />}
                                 disabled={busy || !s.active}
-                                onClick={() => setPending({ verb: "service_stop", unit: s.unit, label: s.label })}
+                                onClick={() => setPending({ kind: "service", verb: "service_stop", unit: s.unit, label: s.label })}
                               >
                                 Stop
                               </Button>
@@ -323,7 +413,7 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
                                 variant="secondary"
                                 iconLeft={<RotateCw size={12} />}
                                 disabled={busy}
-                                onClick={() => setPending({ verb: "service_restart", unit: s.unit, label: s.label })}
+                                onClick={() => setPending({ kind: "service", verb: "service_restart", unit: s.unit, label: s.label })}
                               >
                                 Restart
                               </Button>
@@ -360,6 +450,147 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
           </div>
         </div>
       </Card>
+
+      <Card variant="card" width="full">
+        <CardHeader
+          icon={<Boxes size={18} />}
+          title="Docker containers"
+          subtitle={
+            docker?.available
+              ? `${containers.length} container(s) · ${docker.running ?? containers.filter((c) => (c.state || "").toLowerCase() === "running").length} running · ${(docker.cpu_pct ?? containers.reduce((s, c) => s + (c.cpu_pct ?? 0), 0)).toFixed(1)}% CPU · ${(docker.mem_mb ?? containers.reduce((s, c) => s + (c.mem_mb ?? 0), 0)).toFixed(0)} MB RAM`
+              : docker?.reason ?? docker?.error ?? "Optional: enable /var/run/docker.sock to manage containers from here"
+          }
+          actions={
+            docker?.available ? (
+              <Tag variant="success" size="sm" text="Docker reachable" />
+            ) : (
+              <Tag variant="neutral" size="sm" text="Docker unavailable" />
+            )
+          }
+        />
+        <div className="card-body">
+          {docker?.available ? (
+            <div className="table-wrap">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Container</TableHead>
+                    <TableHead>Image</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead align="right">CPU %</TableHead>
+                    <TableHead align="right">RAM MB</TableHead>
+                    <TableHead align="right">Control</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {containers.map((c) => {
+                    const running = (c.state || "").toLowerCase() === "running";
+                    return (
+                      <TableRow key={c.id}>
+                        <TableCell>
+                          <div className="stack-tight">
+                            <strong className="mono">{c.name}</strong>
+                            <span className="small muted mono">{c.id.slice(0, 12)}</span>
+                          </div>
+                        </TableCell>
+                        <TableCell className="mono small">{c.image}</TableCell>
+                        <TableCell>
+                          <div className="stack-tight">
+                            <Tag
+                              variant={running ? "success" : "neutral"}
+                              size="sm"
+                              text={c.state || "unknown"}
+                            />
+                            <span className="small muted">{c.status}</span>
+                          </div>
+                        </TableCell>
+                        <TableCell align="right" className="mono">
+                          {c.cpu_pct == null ? "—" : c.cpu_pct.toFixed(1)}
+                        </TableCell>
+                        <TableCell align="right" className="mono">
+                          {c.mem_mb == null ? "—" : c.mem_mb.toFixed(1)}
+                        </TableCell>
+                        <TableCell align="right">
+                          <div className="row-tight actions-cell">
+                            <Button
+                              size="extra-small"
+                              variant="secondary"
+                              iconLeft={<Play size={12} />}
+                              disabled={busy || running}
+                              onClick={() =>
+                                setPending({ kind: "docker", verb: "docker_start", id: c.id, name: c.name })
+                              }
+                            >
+                              Start
+                            </Button>
+                            <Button
+                              size="extra-small"
+                              variant="secondary"
+                              buttonType="destructive"
+                              iconLeft={<Square size={12} />}
+                              disabled={busy || !running}
+                              onClick={() =>
+                                setPending({ kind: "docker", verb: "docker_stop", id: c.id, name: c.name })
+                              }
+                            >
+                              Stop
+                            </Button>
+                            <Button
+                              size="extra-small"
+                              variant="secondary"
+                              iconLeft={<RotateCw size={12} />}
+                              disabled={busy || !running}
+                              onClick={() =>
+                                setPending({ kind: "docker", verb: "docker_restart", id: c.id, name: c.name })
+                              }
+                            >
+                              Restart
+                            </Button>
+                            <Button
+                              size="extra-small"
+                              variant="tertiary"
+                              iconLeft={<FileText size={12} />}
+                              onClick={() => setLogsFor({ unit: `docker:${c.id}`, label: c.name })}
+                            >
+                              Logs
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  {containers.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={6} className="muted small">
+                        The Docker socket is reachable but reports no containers.
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </div>
+          ) : (
+            <div className="hint-inline">
+              <Boxes size={13} />{" "}
+              {docker?.reason ?? docker?.error ? (
+                <>Docker reported: <span className="mono">{docker.reason ?? docker.error}</span></>
+              ) : (
+                <>
+                  Docker socket not detected — mount <span className="mono">/var/run/docker.sock</span> into the g7-monitor
+                  service to manage containers here.
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      <AlertSettings
+        settings={stats?.settings ?? null}
+        lastNotification={stats?.last_notification ?? null}
+        notify={notify}
+        onRefresh={onRefresh}
+      />
 
       <Card variant="card" width="full">
         <CardHeader
@@ -404,24 +635,15 @@ export default function Processes({ stats, onAction, busy, notify, rateMs, pause
 
       <ConfirmDialog
         open={pending !== null}
-        title={
-          pending?.verb === "service_stop"
-            ? `Stop ${pending?.label}?`
-            : pending?.verb === "service_start"
-              ? `Start ${pending?.label}?`
-              : `Restart ${pending?.label}?`
-        }
-        body={
-          <>
-            Action <span className="mono">{pending?.verb}</span> on unit <span className="mono">{pending?.unit}</span>. The
-            service is unavailable for a few seconds and dependent clients may need to retry.
-          </>
-        }
-        confirmLabel={pending?.verb === "service_stop" ? "Stop service" : pending?.verb === "service_start" ? "Start service" : "Restart service"}
-        danger={pending?.verb === "service_stop"}
+        title={pendingTitle(pending)}
+        body={pendingBody(pending)}
+        confirmLabel={pendingConfirmLabel(pending)}
+        danger={pendingDanger(pending)}
         busy={busy}
         onConfirm={() => {
-          if (pending) void onAction(pending.verb, pending.unit);
+          if (pending?.kind === "service") void onAction(pending.verb, pending.unit);
+          else if (pending?.kind === "process") void onAction("process_kill", String(pending.pid));
+          else if (pending?.kind === "docker") void onAction(pending.verb, pending.id);
           setPending(null);
         }}
         onCancel={() => setPending(null)}

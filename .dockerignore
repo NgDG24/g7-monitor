@@ -1,0 +1,27 @@
+# Build artifacts and caches: everything here is rebuilt inside the image.
+target/
+web/node_modules/
+web/dist/
+web/.vite/
+web/tsconfig.tsbuildinfo
+
+# VCS and CI metadata: not needed to build the image.
+.git/
+.gitattributes
+.github/
+
+# Documentation and screenshots: not shipped in the runtime image.
+docs/
+*.md
+!README.md
+
+# Runtime state must never leak into the image.
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+.env
+docker-compose*.yml
+Dockerfile
+.dockerignore

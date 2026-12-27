@@ -252,7 +252,15 @@ export default function App() {
         </TabsContent>
 
         <TabsContent value="processes">
-          <Processes stats={stats} onAction={onAction} busy={busy} notify={notify} rateMs={rateMs} paused={paused} />
+          <Processes
+            stats={stats}
+            onAction={onAction}
+            busy={busy}
+            notify={notify}
+            rateMs={rateMs}
+            paused={paused}
+            onRefresh={() => void refresh()}
+          />
         </TabsContent>
 
         <TabsContent value="energy">

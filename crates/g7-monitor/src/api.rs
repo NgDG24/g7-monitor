@@ -15,7 +15,12 @@ use serde_json::{json, Value};
 
 use crate::alerts::{self, AlertInput};
 use crate::config::Config;
-use crate::pricing::{calc_vnd, days_in_month, now_unix, round1, round3, round6, vn_date};
+use crate::docker;
+use crate::notify;
+use crate::pricing::{
+    calc_cost, calc_vnd, days_in_month, format_amount, format_money, now_unix, round1, round3,
+    round6, round_money, vn_date,
+};
 use crate::settings::{save_setting, Settings};
 use crate::state::App;
 use crate::sysfs::{combined, run};
@@ -235,10 +240,21 @@ pub fn energy_report(app: &Arc<App>) -> Value {
         "month_kwh": round6(month_kwh),
         "proj_month_kwh": round3(proj_month_kwh),
         "proj30_kwh": round3(proj30_kwh),
+        // legacy VND keys keep working for existing clients ...
         "today_vnd": calc_vnd(&settings, today_kwh).round(),
         "month_vnd": calc_vnd(&settings, month_kwh).round(),
         "proj_month_vnd": calc_vnd(&settings, proj_month_kwh).round(),
         "proj30_vnd": calc_vnd(&settings, proj30_kwh).round(),
+        // ... and these follow the configured currency and its decimals
+        "today_cost": round_money(&settings, calc_cost(&settings, today_kwh)),
+        "month_cost": round_money(&settings, calc_cost(&settings, month_kwh)),
+        "proj_month_cost": round_money(&settings, calc_cost(&settings, proj_month_kwh)),
+        "projected_30d_cost": round_money(&settings, calc_cost(&settings, proj30_kwh)),
+        "currency_code": settings.currency_code,
+        "currency_symbol": settings.currency_symbol,
+        "currency_decimals": settings.currency_decimals,
+        "preset": settings.preset,
+        "today_cost_label": format_money(&settings, calc_cost(&settings, today_kwh)),
         "rate_desc": settings.rate_desc(),
         "avg_daily_kwh": round3(avg_daily),
         "days_of_data": n,
@@ -252,7 +268,10 @@ pub fn energy_report(app: &Arc<App>) -> Value {
 
 /// Build the alert input from the last collected telemetry.
 pub fn alert_input(app: &Arc<App>) -> AlertInput {
-    let disks = app.live_val("disks", "").unwrap_or(Value::Null);
+    // `disks` and `services` are arrays at the top level of the live snapshot, so
+    // they are read as whole sections (`live_val` takes a key *inside* a section).
+    let live = app.live.read().map(|l| l.clone()).unwrap_or(Value::Null);
+    let disks = live.get("disks").cloned().unwrap_or(Value::Null);
     let disk = |key: &str| -> Value {
         disks
             .as_array()
@@ -275,8 +294,9 @@ pub fn alert_input(app: &Arc<App>) -> AlertInput {
         smart_field(key, field).as_str().map(|s| s.to_string())
     };
 
-    let inactive = app
-        .live_val("services", "")
+    let inactive = live
+        .get("services")
+        .cloned()
         .unwrap_or(Value::Null)
         .as_array()
         .map(|arr| {
@@ -320,12 +340,140 @@ pub enum PlannedAction {
     Spindown,
     Smart,
     Power { verb: &'static str },
+    /// Send SIGTERM to one process (`process_kill`).
+    ProcessKill(u32),
+    /// Start / stop / restart one Docker container.
+    Docker { verb: &'static str, id: String },
 }
 
 pub type ActionError = (StatusCode, String);
 
 fn deny(code: StatusCode, msg: &str) -> ActionError {
     (code, msg.to_string())
+}
+
+/// Process names that must never be signalled from the dashboard: losing any of
+/// them can cut network access, log the operator out, or kill the monitor.
+///
+/// A trailing `*` is a prefix match. `comm` is truncated to 15 bytes by the
+/// kernel, so long entries are also matched on their truncated form.
+pub const PROTECTED_COMMS: &[&str] = &[
+    "systemd",
+    "systemd-logind",
+    "systemd-journald",
+    "systemd*",
+    "init",
+    "sshd",
+    "sshd-session",
+    "tailscaled",
+    "g7-monitor",
+    "dockerd",
+    "containerd",
+    "dbus-daemon",
+    "smbd",
+    "nmbd",
+    "hd-idle",
+    "logind",
+    "cockpit*",
+    "gnome-remote-desktop*",
+    "Xorg",
+    "gnome-shell",
+];
+
+/// Kernel `comm` is at most `TASK_COMM_LEN - 1` bytes.
+pub const COMM_MAX: usize = 15;
+
+/// True when `comm` names a service the dashboard refuses to touch.
+pub fn protected_comm(comm: &str) -> bool {
+    let comm = comm.trim();
+    if comm.is_empty() {
+        return false;
+    }
+    PROTECTED_COMMS.iter().any(|pattern| {
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            comm.starts_with(prefix) || (comm.len() >= COMM_MAX && prefix.starts_with(comm))
+        } else if comm == *pattern {
+            true
+        } else {
+            // long names arrive truncated, e.g. `systemd-journal`
+            comm.len() >= COMM_MAX && pattern.starts_with(comm)
+        }
+    })
+}
+
+/// A PID target is a plain decimal number, nothing else.
+pub fn parse_pid(target: &str) -> Result<u32, ActionError> {
+    let t = target.trim();
+    match t.parse::<u32>() {
+        Ok(pid) if !t.is_empty() && t.len() <= 10 && t.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(pid)
+        }
+        _ => Err(deny(StatusCode::BAD_REQUEST, "target must be a numeric PID")),
+    }
+}
+
+/// Pure safety guard for `process_kill`.
+///
+/// `403` for PID 0/1, the monitor itself, a protected service name and kernel
+/// threads (empty `cmdline`); `400` when the target is not a number.
+pub fn guard_process_kill(
+    target: &str,
+    own_pid: u32,
+    cmdline: &str,
+    comm: &str,
+) -> Result<u32, ActionError> {
+    let pid = parse_pid(target)?;
+    if pid <= 1 {
+        return Err(deny(
+            StatusCode::FORBIDDEN,
+            "refusing to signal PID 0/1 (init/system)",
+        ));
+    }
+    if pid == own_pid {
+        return Err(deny(
+            StatusCode::FORBIDDEN,
+            "refusing to signal the monitor itself",
+        ));
+    }
+    if protected_comm(comm) {
+        return Err(deny(
+            StatusCode::FORBIDDEN,
+            &format!("refusing to signal a protected service ({comm})"),
+        ));
+    }
+    if cmdline.trim().is_empty() {
+        return Err(deny(
+            StatusCode::FORBIDDEN,
+            &format!("refusing to signal kernel thread (PID {pid})"),
+        ));
+    }
+    Ok(pid)
+}
+
+/// Read `/proc/<pid>` and apply the guard before anything is signalled.
+pub fn validate_process_kill(target: &str) -> Result<u32, ActionError> {
+    let pid = parse_pid(target)?;
+    // `/proc/0` does not exist, so without this check PID 0 would come back as a
+    // 400 "no such process" instead of the 403 the guard promises for PID 0/1.
+    if pid <= 1 {
+        return Err(deny(
+            StatusCode::FORBIDDEN,
+            "refusing to signal PID 0/1 (init/system)",
+        ));
+    }
+    let base = Path::new("/proc").join(pid.to_string());
+    let Ok(raw) = std::fs::read(base.join("cmdline")) else {
+        return Err(deny(
+            StatusCode::BAD_REQUEST,
+            &format!("no such process: PID {pid}"),
+        ));
+    };
+    let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ").trim().to_string();
+    let comm = std::fs::read_to_string(base.join("comm"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    guard_process_kill(target, std::process::id(), &cmdline, &comm)
 }
 
 /// Pure allowlist validation; nothing here trusts the client.
@@ -353,6 +501,41 @@ pub fn validate_action(cfg: &Config, action: &str, target: &str) -> Result<Plann
                     &format!("{unit} is not in the actionable allowlist"),
                 )),
             }
+        }
+        "process_kill" => validate_process_kill(unit).map(PlannedAction::ProcessKill),
+        "docker_start" | "docker_stop" | "docker_restart" => {
+            if unit.is_empty() {
+                return Err(deny(
+                    StatusCode::BAD_REQUEST,
+                    "target (container id or name) is required",
+                ));
+            }
+            if !docker::valid_container_id(unit) {
+                return Err(deny(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{unit} is not a valid container id or name"),
+                ));
+            }
+            // Plan-time guard: the id we can read from this process' cgroup or
+            // mount table is the authoritative one. It cannot know Docker names,
+            // so `execute_docker` repeats the check after `resolve_id`.
+            if let Some(own) = docker::own_container_id() {
+                if docker::same_container(&own, unit) {
+                    return Err(deny(
+                        StatusCode::FORBIDDEN,
+                        "refusing to act on the container running g7-monitor",
+                    ));
+                }
+            }
+            let verb = match action.trim() {
+                "docker_start" => "start",
+                "docker_stop" => "stop",
+                _ => "restart",
+            };
+            Ok(PlannedAction::Docker {
+                verb,
+                id: unit.to_string(),
+            })
         }
         "hdd_spindown" => Ok(PlannedAction::Spindown),
         "refresh_smart" => Ok(PlannedAction::Smart),
@@ -392,21 +575,27 @@ pub fn log_unit(cfg: &Config, requested: &str) -> Option<String> {
 
 // ----------------------------------------------------------------- CSV export
 
-/// `date,kwh,cost_vnd,pricing_mode` rows for every stored day.
+/// `date,kwh,cost,currency,pricing_mode` rows for every stored day.
+///
+/// `cost` is written with the configured decimals and no symbol, so a
+/// spreadsheet reads it as a number whatever the currency is.
 pub fn build_csv(days: &[(String, f64)], settings: &Settings) -> String {
-    let mut out = String::from("date,kwh,cost_vnd,pricing_mode\n");
+    let mut out = String::from(CSV_HEADER);
     for (day, kwh) in days {
-        let cost = calc_vnd(settings, *kwh).round() as i64;
         out.push_str(&format!(
-            "{},{:.6},{},{}\n",
+            "{},{:.6},{},{},{}\n",
             csv_field(day),
             kwh,
-            cost,
+            format_amount(settings, calc_cost(settings, *kwh)),
+            csv_field(&settings.currency_code),
             csv_field(&settings.pricing_mode)
         ));
     }
     out
 }
+
+/// Header of `/api/export.csv`.
+pub const CSV_HEADER: &str = "date,kwh,cost,currency,pricing_mode\n";
 
 fn csv_field(value: &str) -> String {
     if value.contains(',') || value.contains('"') || value.contains('\n') {
@@ -525,7 +714,9 @@ pub async fn api_stats(State(app): State<Arc<App>>) -> Json<Value> {
         out = json!({});
     }
     let settings = app.settings_snapshot();
-    let alerts = alerts::evaluate(&alert_input(&app));
+    // the operator's own thresholds apply here too, so a CPU/GPU/disk limit set
+    // in /api/settings changes the dashboard alerts and the webhooks together
+    let alerts = alerts::evaluate_with(&alert_input(&app), &settings.thresholds());
     let tailscale_ip = app.live_str("addrs", "tailscale_ip");
     let lan_ip = app.live_str("addrs", "lan_ip");
     let addr = pick_addr(tailscale_ip.as_deref(), lan_ip.as_deref());
@@ -543,6 +734,21 @@ pub async fn api_stats(State(app): State<Arc<App>>) -> Json<Value> {
     out["uptime_sec"] = json!(crate::sysfs::read_uptime());
     out["energy"] = energy_report(&app);
     out["settings"] = settings.to_json();
+    // Docker is optional: with no socket the section is present but empty, so
+    // clients never have to special-case a missing key.
+    if out.get("docker").is_none() {
+        out["docker"] = docker::unavailable();
+    }
+    out["currency_code"] = json!(settings.currency_code);
+    out["currency_symbol"] = json!(settings.currency_symbol);
+    out["currency_decimals"] = json!(settings.currency_decimals);
+    out["preset"] = json!(settings.preset);
+    out["fixed_rate"] = json!(settings.fixed_rate_vnd);
+    out["tiers"] = json!(settings.evn_tiers_vnd);
+    out["webhook_enabled"] = json!(settings.webhook_enabled);
+    out["webhook_configured"] = json!(settings.webhook_configured());
+    out["webhook_url_masked"] = json!(settings.webhook_url_masked());
+    out["last_notification"] = app.last_notification();
     out["alerts"] = alerts::to_json(&alerts);
     out["alerts_summary"] = alerts::summary(&alerts);
     // Deployment / retention metadata: clients render these instead of keeping
@@ -638,6 +844,8 @@ pub async fn api_history(
                         "day": day,
                         "kwh": round3(kwh),
                         "vnd": calc_vnd(&settings, kwh).round(),
+                        "cost": round_money(&settings, calc_cost(&settings, kwh)),
+                        "currency": settings.currency_code.clone(),
                         "pricing_mode": settings.pricing_mode.clone(),
                     }));
                 }
@@ -691,6 +899,22 @@ pub async fn api_processes() -> (StatusCode, Json<Value>) {
     )
 }
 
+/// `docker:<id|name>` log target from a `?service=` value.
+///
+/// Only the literal `docker:` prefix is matched case-insensitively; the id or
+/// name behind it keeps its original case, because Docker names are case
+/// sensitive (`MixedCaseName` must reach the daemon exactly as typed).
+pub fn docker_log_target(requested: &str) -> Option<String> {
+    if !requested
+        .get(..7)
+        .map(|p| p.eq_ignore_ascii_case("docker:"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(requested[7..].trim().to_string())
+}
+
 /// `GET /api/logs?service=<unit>&lines=<1..200>` - read one unit's journal.
 pub async fn api_logs(
     State(app): State<Arc<App>>,
@@ -707,6 +931,56 @@ pub async fn api_logs(
             Json(json!({ "ok": false, "error": "service is required", "allowed": app.cfg.loggable_units() })),
         );
     }
+    let lines = q
+        .get("lines")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, MAX_LOG_LINES);
+    // `docker:<id|name>` reads a container log through the Docker socket
+    // (only the `docker:` prefix is matched case-insensitively: Docker names and
+    // ids are case sensitive, so a `MixedCaseName` must reach the daemon intact)
+    if let Some(id) = docker_log_target(&requested) {
+        if !docker::valid_container_id(&id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid container id: {id}") })),
+            );
+        }
+        let sock = docker::socket_path();
+        if !sock.exists() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("docker socket not found at {}", sock.display()),
+                })),
+            );
+        }
+        let live = app.live.read().map(|l| l.clone()).unwrap_or(Value::Null);
+        let full = docker::resolve_id(&live, &id);
+        return match docker::logs(&sock, &full, lines).await {
+            Ok(log) => {
+                let service = format!("docker:{id}");
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "service": service,
+                        "unit": service,
+                        "container": full,
+                        "lines": log,
+                        "count": log.len(),
+                        "requested_lines": lines,
+                        "exit_code": 0,
+                        "ts": now_unix(),
+                    })),
+                )
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": e, "container": full })),
+            ),
+        };
+    }
     let Some(unit) = log_unit(&app.cfg, &requested) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -717,11 +991,6 @@ pub async fn api_logs(
             })),
         );
     };
-    let lines = q
-        .get("lines")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50)
-        .clamp(1, MAX_LOG_LINES);
     let n = lines.to_string();
     let output = run(
         "journalctl",
@@ -798,6 +1067,18 @@ pub async fn api_settings(
 ) -> (StatusCode, Json<Value>) {
     if let Err(err) = authorize(&app.cfg, &headers) {
         return denied(err);
+    }
+    // Reject a bad webhook URL loudly instead of silently ignoring it: the
+    // masked placeholder and an empty string are the two legal non-URL inputs.
+    if let Some(raw) = body.get("webhook_url").and_then(|v| v.as_str()) {
+        if !raw.is_empty() && !raw.contains('•') {
+            if let Err(e) = notify::validate_webhook_url(raw) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid webhook_url: {e}") })),
+                );
+            }
+        }
     }
     let mut s = app.settings_snapshot();
     let changed = s.apply_patch(&body);
@@ -956,7 +1237,137 @@ pub async fn api_action(
                 ),
             }
         }
+        PlannedAction::ProcessKill(pid) => {
+            // SIGTERM only: nothing here can send SIGKILL or a signal number.
+            let pid_s = pid.to_string();
+            let out = run("kill", &["-TERM", pid_s.as_str()])
+                .or_else(|| run("/bin/kill", &["-TERM", pid_s.as_str()]));
+            match out {
+                Some(o) if o.status.success() => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "action": action,
+                        "target": pid_s,
+                        "signal": "SIGTERM",
+                        "message": format!("SIGTERM sent to PID {pid}"),
+                        "detail": combined(&o),
+                    })),
+                ),
+                Some(o) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": false,
+                        "action": action,
+                        "target": pid_s,
+                        "signal": "SIGTERM",
+                        "error": format!("kill failed (exit {:?})", o.status.code()),
+                        "detail": combined(&o),
+                    })),
+                ),
+                None => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": "kill could not be executed" })),
+                ),
+            }
+        }
+        PlannedAction::Docker { verb, id } => {
+            let sock = docker::socket_path();
+            if !sock.exists() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "action": action,
+                        "error": format!("docker socket not found at {}", sock.display()),
+                    })),
+                );
+            }
+            let live = app.live.read().map(|l| l.clone()).unwrap_or(Value::Null);
+            let full = docker::resolve_id(&live, &id);
+            // self-stop guard, applied AFTER the name/short-id resolution so
+            // `docker_stop` on `g7-monitor`, its short id or its full id is
+            // always refused instead of killing the monitor
+            if docker::is_own_container(&live, &full) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "action": action,
+                        "target": full,
+                        "error": "refusing to act on the container running g7-monitor",
+                    })),
+                );
+            }
+            match docker::action(&sock, verb, &full).await {
+                Ok(message) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "action": action,
+                        "target": full,
+                        "message": message,
+                    })),
+                ),
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "action": action, "target": full, "error": e })),
+                ),
+            }
+        }
     }
+}
+
+/// `POST /api/alerts/test` - push one test notification through the configured
+/// webhook so the operator can verify the setup without waiting for an alert.
+pub async fn api_alerts_test(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Err(err) = authorize(&app.cfg, &headers) {
+        return denied(err);
+    }
+    let settings = app.settings_snapshot();
+    if !settings.webhook_configured() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "no webhook configured: set webhook_url in /api/settings first",
+                "webhook_configured": false,
+            })),
+        );
+    }
+    let ts = now_unix();
+    let delivery = notify::deliver(
+        settings.clone(),
+        "g7-monitor test notification".to_string(),
+        format!(
+            "test push from {} ({})",
+            app.cfg.host(),
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .await;
+    if let Ok(mut n) = app.notifier.lock() {
+        n.record(ts, &delivery);
+    }
+    let code = if delivery.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (
+        code,
+        Json(json!({
+            "ok": delivery.ok,
+            "webhook_configured": true,
+            "webhook_type": settings.webhook_type,
+            "message": delivery.message,
+            "ts": ts,
+            "last_notification": delivery.to_json(ts),
+        })),
+    )
 }
 
 /// Persist freshly read HDD SMART data so the badge survives a restart.
@@ -1094,10 +1505,10 @@ mod tests {
             &s,
         );
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "date,kwh,cost_vnd,pricing_mode");
+        assert_eq!(lines[0], "date,kwh,cost,currency,pricing_mode");
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[1], "2026-12-25,0.250000,750,fixed");
-        assert_eq!(lines[2], "2026-12-26,1.000000,3000,fixed");
+        assert_eq!(lines[1], "2026-12-25,0.250000,750,VND,fixed");
+        assert_eq!(lines[2], "2026-12-26,1.000000,3000,VND,fixed");
     }
 
     #[test]
@@ -1115,7 +1526,8 @@ mod tests {
     #[test]
     fn csv_export_is_header_only_without_data() {
         let csv = build_csv(&[], &Settings::default());
-        assert_eq!(csv, "date,kwh,cost_vnd,pricing_mode\n");
+        assert_eq!(csv, CSV_HEADER);
+        assert_eq!(csv, "date,kwh,cost,currency,pricing_mode\n");
     }
 
     #[test]
@@ -1288,5 +1700,295 @@ mod tests {
         // the two lists the Web/TUI must not duplicate
         assert!(cfg.manageable_unit("smbd").is_some());
         assert!(cfg.is_protected("tailscaled"));
+    }
+
+    // ------------------------------------------------- process_kill guard
+
+    #[test]
+    fn webhook_url_validation_is_strict() {
+        use crate::notify::validate_webhook_url;
+        assert!(validate_webhook_url("https://discord.com/api/webhooks/1/tok").is_ok());
+        // a LAN ntfy still works
+        assert!(validate_webhook_url("http://192.168.1.9:9999/hook").is_ok());
+        assert!(validate_webhook_url("file:///etc/passwd").is_err());
+        assert!(validate_webhook_url("ftp://host/x").is_err());
+        assert!(validate_webhook_url("http://169.254.169.254/latest").is_err());
+        // loopback is refused, plain and mapped, v4 and v6
+        assert!(validate_webhook_url("http://127.0.0.1:9999/hook").is_err());
+        assert!(validate_webhook_url("http://localhost:8080/hook").is_err());
+        assert!(validate_webhook_url("http://[::1]:8080/hook").is_err());
+        assert!(validate_webhook_url("http://[::ffff:169.254.169.254]:80/x").is_err());
+        assert!(validate_webhook_url("not a url").is_err());
+        assert!(validate_webhook_url("https://h/\u{7}x").is_err());
+    }
+
+    #[test]
+    fn protected_process_names_cover_the_docker_and_ssh_stack() {
+        // losing any of these cuts remote access or the container runtime
+        for comm in ["sshd-session", "dockerd", "containerd", "sshd", "tailscaled"] {
+            assert!(protected_comm(comm), "{comm} must be protected");
+        }
+        assert!(!protected_comm("bash"));
+        // the guard refuses PID 0 with 403, exactly like PID 1
+        assert!(matches!(
+            guard_process_kill("0", 4242, "/sbin/init", "systemd"),
+            Err((StatusCode::FORBIDDEN, _))
+        ));
+    }
+
+    #[test]
+    fn process_kill_denies_pid_one_self_and_kernel_threads() {
+        let own = 4242;
+        // PID 0 and 1 are always refused
+        for pid in ["0", "1", " 1 "] {
+            assert!(
+                matches!(
+                    guard_process_kill(pid, own, "/sbin/init", "systemd"),
+                    Err((StatusCode::FORBIDDEN, _))
+                ),
+                "{pid} must be forbidden"
+            );
+        }
+        // the monitor never signals itself
+        assert!(matches!(
+            guard_process_kill("4242", own, "/usr/local/bin/g7-monitor", "g7-monitor"),
+            Err((StatusCode::FORBIDDEN, _))
+        ));
+        // kernel threads have no cmdline
+        assert!(matches!(
+            guard_process_kill("17", own, "", "kworker/0:1"),
+            Err((StatusCode::FORBIDDEN, _))
+        ));
+        assert!(matches!(
+            guard_process_kill("17", own, "   ", "ksoftirqd/0"),
+            Err((StatusCode::FORBIDDEN, _))
+        ));
+    }
+
+    #[test]
+    fn process_kill_denies_protected_service_names() {
+        for comm in [
+            "systemd",
+            "systemd-logind",
+            "systemd-journal",
+            "init",
+            "sshd",
+            "tailscaled",
+            "g7-monitor",
+            "dbus-daemon",
+            "smbd",
+            "nmbd",
+            "hd-idle",
+            "cockpit-bridge",
+            "gnome-remote-de",
+            "Xorg",
+            "gnome-shell",
+        ] {
+            assert!(
+                matches!(
+                    guard_process_kill("1234", 1, "/usr/bin/whatever", comm),
+                    Err((StatusCode::FORBIDDEN, _))
+                ),
+                "{comm} must be protected"
+            );
+            assert!(protected_comm(comm), "{comm} must be in the protected list");
+        }
+        // ordinary user processes are allowed
+        assert!(!protected_comm("node"));
+        assert!(!protected_comm("ffmpeg"));
+        assert!(!protected_comm(""));
+        assert_eq!(guard_process_kill("1234", 1, "ffmpeg -i in.mp4", "ffmpeg"), Ok(1234));
+        assert_eq!(
+            guard_process_kill(" 1234 ", 1, "/usr/bin/node server.js", "node"),
+            Ok(1234)
+        );
+    }
+
+    #[test]
+    fn process_kill_rejects_non_numeric_targets_with_400() {
+        for target in ["", " ", "abc", "-1", "1.5", "1;reboot", "0x10", "99999999999", "../1"] {
+            assert!(
+                matches!(parse_pid(target), Err((StatusCode::BAD_REQUEST, _))),
+                "{target} must be a 400"
+            );
+            assert!(matches!(
+                guard_process_kill(target, 2, "x", "node"),
+                Err((StatusCode::BAD_REQUEST, _))
+            ));
+        }
+        assert_eq!(parse_pid("1234"), Ok(1234));
+        // a PID that does not exist is a 400, never a signal
+        assert!(matches!(
+            validate_process_kill("999999"),
+            Err((StatusCode::BAD_REQUEST, _))
+        ));
+        // PID 1 exists but stays forbidden
+        assert!(matches!(
+            validate_process_kill("1"),
+            Err((StatusCode::FORBIDDEN, _))
+        ));
+    }
+
+    #[test]
+    fn process_kill_is_routed_through_validate_action() {
+        let c = cfg();
+        assert!(matches!(
+            validate_action(&c, "process_kill", "1"),
+            Err((StatusCode::FORBIDDEN, _))
+        ));
+        assert!(matches!(
+            validate_action(&c, "process_kill", "nope"),
+            Err((StatusCode::BAD_REQUEST, _))
+        ));
+    }
+
+    // ---------------------------------------------------- docker actions
+
+    #[test]
+    fn docker_actions_are_validated() {
+        let c = cfg();
+        assert_eq!(
+            validate_action(&c, "docker_start", "g7-web"),
+            Ok(PlannedAction::Docker { verb: "start", id: "g7-web".into() })
+        );
+        assert_eq!(
+            validate_action(&c, "docker_stop", "3f4a1b2c9d8e"),
+            Ok(PlannedAction::Docker { verb: "stop", id: "3f4a1b2c9d8e".into() })
+        );
+        assert_eq!(
+            validate_action(&c, "docker_restart", "g7-web"),
+            Ok(PlannedAction::Docker { verb: "restart", id: "g7-web".into() })
+        );
+        for bad in ["", " ", "../etc/passwd", "web/../x", "-x", "web stop"] {
+            assert!(
+                matches!(
+                    validate_action(&c, "docker_stop", bad),
+                    Err((StatusCode::BAD_REQUEST, _))
+                ),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_logs_requests_are_validated() {
+        // the id half of `docker:<id>` goes through the same allowlist
+        assert!(crate::docker::valid_container_id("g7-web"));
+        assert!(!crate::docker::valid_container_id("docker:g7-web"));
+        assert!(!crate::docker::valid_container_id("g7-web?tail=1"));
+    }
+
+    #[test]
+    fn docker_log_targets_keep_the_container_name_case() {
+        // only the `docker:` prefix is case insensitive
+        assert_eq!(docker_log_target("docker:g7-web").as_deref(), Some("g7-web"));
+        assert_eq!(
+            docker_log_target("DOCKER:MixedCaseName").as_deref(),
+            Some("MixedCaseName")
+        );
+        assert_eq!(
+            docker_log_target("docker:3F4A1B2C9D8E").as_deref(),
+            Some("3F4A1B2C9D8E")
+        );
+        // a journal unit is never mistaken for a container
+        assert_eq!(docker_log_target("smbd"), None);
+        assert_eq!(docker_log_target("docke:g7-web"), None);
+        assert_eq!(docker_log_target(""), None);
+    }
+
+    // ---------------------------------------------------- stats thresholds
+
+    fn stats_app(cpu_temp: f64, disk_pct: f64) -> Arc<App> {
+        let live = json!({
+            "temps": { "cpu": cpu_temp },
+            "disks": [
+                { "key": "ssd", "pct": disk_pct },
+                { "key": "hdd", "pct": disk_pct }
+            ],
+            "services": []
+        });
+        Arc::new(App {
+            cfg: Arc::new(cfg()),
+            devices: crate::detect::Devices {
+                hdd: "sda".into(),
+                ssd: "nvme0n1".into(),
+            },
+            db: std::sync::Mutex::new(
+                rusqlite::Connection::open_in_memory().expect("in-memory db"),
+            ),
+            settings: std::sync::RwLock::new(Settings::default()),
+            live: std::sync::RwLock::new(live),
+            pending_kwh: std::sync::Mutex::new(0.0),
+            smart_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            notifier: std::sync::Mutex::new(crate::notify::Notifier::default()),
+        })
+    }
+
+    fn alert_ids(v: &Value) -> Vec<String> {
+        v["alerts"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["id"].as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn stats_alerts_follow_the_configured_thresholds() {
+        // 70 °C is under the 80 °C default, 90 % SSD/HDD is over the 85 % default
+        let app = stats_app(70.0, 90.0);
+        let Json(first) = api_stats(State(app.clone())).await;
+        assert!(!alert_ids(&first).contains(&"cpu_temp".to_string()));
+        assert!(alert_ids(&first).contains(&"ssd_usage".to_string()));
+        assert!(alert_ids(&first).contains(&"hdd_usage".to_string()));
+
+        // a stricter CPU limit and a looser disk limit change /api/stats at once
+        {
+            let mut s = app.settings.write().expect("settings lock");
+            s.alert_cpu_temp_c = 60.0;
+            s.alert_disk_pct = 95.0;
+        }
+        let Json(second) = api_stats(State(app.clone())).await;
+        let ids = alert_ids(&second);
+        assert!(ids.contains(&"cpu_temp".to_string()));
+        assert!(!ids.contains(&"ssd_usage".to_string()));
+        assert!(!ids.contains(&"hdd_usage".to_string()));
+        assert!(second["alerts_summary"]["total"].as_u64().unwrap() >= 1);
+
+        // and raising the CPU limit above the reading clears that alert too
+        {
+            let mut s = app.settings.write().expect("settings lock");
+            s.alert_cpu_temp_c = 95.0;
+        }
+        let Json(third) = api_stats(State(app)).await;
+        assert!(!alert_ids(&third).contains(&"cpu_temp".to_string()));
+    }
+
+    // -------------------------------------------------- csv / currency
+
+    #[test]
+    fn csv_follows_the_configured_currency() {
+        let mut s = Settings::default();
+        s.apply_patch(&json!({ "preset": "us_avg" }));
+        let csv = build_csv(&[("2026-12-26".to_string(), 10.0)], &s);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "date,kwh,cost,currency,pricing_mode");
+        // 10 kWh * 0.17 USD, two decimals, no symbol
+        assert_eq!(lines[1], "2026-12-26,10.000000,1.70,USD,fixed");
+    }
+
+    #[test]
+    fn energy_report_has_currency_aware_costs() {
+        // pure helpers behind the report: same numbers, currency aware keys
+        let mut s = Settings::default();
+        s.pricing_mode = "fixed".into();
+        s.fixed_rate_vnd = 3500.0;
+        assert_eq!(calc_cost(&s, 2.0), calc_vnd(&s, 2.0));
+        assert_eq!(round_money(&s, 7000.4), 7000.0);
+        assert_eq!(format_money(&s, 7000.0), "7000 VND");
+        s.apply_patch(&json!({ "preset": "eu_avg" }));
+        assert_eq!(format_money(&s, calc_cost(&s, 2.0)), "\u{20ac}0.60");
     }
 }

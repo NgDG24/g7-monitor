@@ -1,0 +1,78 @@
+# g7-monitor - example Docker Compose stack.
+#
+#   docker compose -f docker-compose.example.yml up -d
+#   docker compose -f docker-compose.example.yml logs -f
+#
+# The image ships the API server (g7-monitor), the terminal dashboard (g7-tui)
+# and the shell reporter (g7-stats). Only the server runs by default.
+services:
+  g7-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: g7-monitor:local
+    container_name: g7-monitor
+    restart: unless-stopped
+
+    environment:
+      # Listen on all interfaces *inside* the container; only the published
+      # port below is reachable from the host.
+      G7_BIND: 0.0.0.0:8080
+      G7_DB_PATH: /var/lib/g7-monitor/metrics.db
+      G7_WEB_DIR: /usr/local/share/g7-monitor/web
+      # Shared secret for POST /api/action, POST /api/settings and GET /api/logs.
+      # Leave empty for read-only use on a trusted network, or export it:
+      #   G7_API_TOKEN=$(openssl rand -hex 32) docker compose up -d
+      G7_API_TOKEN: ${G7_API_TOKEN:-}
+      # Optional: friendly name in the dashboard header.
+      # G7_HOST_LABEL: home-lab-nas
+
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    volumes:
+      # Persistent SQLite database and rollups: never put this on a network share.
+      - g7-data:/var/lib/g7-monitor
+
+      # Optional: read-only Docker socket, needed by the container view of the
+      # dashboard. Mounting it grants the container read access to Docker state.
+      # - /var/run/docker.sock:/var/run/docker.sock:ro
+
+      # Optional: host sysfs, used for real disk / thermal / RAPL readings
+      # instead of the container's own (empty) view.
+      # - /sys:/sys:ro
+
+      # Optional: host /proc, for real CPU, memory and process metrics.
+      # - /proc:/proc:ro
+
+      # Optional: the spinning-disk share, so the usage alert and the "HDD
+      # filling up" warning work.
+      # - /srv/nas/share:/srv/nas/share:ro
+
+    # Healthcheck is baked into the image:
+    #   curl -fsS http://127.0.0.1:8080/api/stats
+    # Override only if you change G7_BIND to another port.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/api/stats"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+    # Host metrics are only truthful with the host network namespace. Trade-off:
+    # with `network_mode: host` the `ports` block above is ignored, and the API
+    # listens directly on port 8080 of the host, so restrict access with a
+    # firewall rule and set G7_API_TOKEN.
+    # network_mode: host
+
+    # Disk health uses smartctl, which needs elevated access to the block
+    # devices. Grant only what you need; on many systems `privileged: true` is
+    # the only way to reach /dev/sd* from inside a container.
+    # privileged: true
+
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  g7-data:
+    driver: local

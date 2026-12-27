@@ -19,17 +19,24 @@ import {
 } from "@openuidev/react-ui";
 import { Download, Gauge, PlugZap, Save, Zap } from "lucide-react";
 import {
+  CURRENCY_PRESETS,
   DEFAULT_TIERS,
   TIER_LABELS,
-  calcVnd,
+  calcCost,
+  currencyOf,
+  dailyCost,
   downloadCsv,
   fmtKwh,
   fmtNum,
-  fmtVnd,
   getHistory,
+  money,
+  moneyExact,
+  presetById,
   saveSettings,
+  type Currency,
   type History,
   type Settings,
+  type SettingsPatch,
   type Stats,
 } from "./api";
 import { Metric } from "./widgets";
@@ -85,28 +92,55 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
       if (!d) return d;
       const tiers = [...(d.evn_tiers_vnd ?? DEFAULT_TIERS)];
       tiers[index] = value;
-      return { ...d, evn_tiers_vnd: tiers };
+      return { ...d, evn_tiers_vnd: tiers, preset: "custom" };
     });
     setDirty(true);
+  };
+
+  /// A preset rewrites the currency + tariff bundle locally; the backend does
+  /// exactly the same thing in `apply_patch()` before saving.
+  const applyPreset = (id: string) => {
+    const preset = presetById(id);
+    if (!preset) return;
+    const bundle = preset.bundle;
+    if (!bundle) {
+      patch({ preset: "custom" });
+      return;
+    }
+    patch({
+      preset: preset.id,
+      currency_code: bundle.currency_code,
+      currency_symbol: bundle.currency_symbol,
+      currency_decimals: bundle.currency_decimals,
+      pricing_mode: bundle.pricing_mode,
+      fixed_rate_vnd: bundle.fixed_rate,
+      evn_vat_pct: bundle.evn_vat_pct,
+      ...(bundle.tiers ? { evn_tiers_vnd: bundle.tiers } : {}),
+    });
   };
 
   const onSave = async () => {
     if (!draft) return;
     setSaving(true);
     try {
-      const res = await saveSettings({
+      const body: SettingsPatch = {
+        preset: draft.preset,
         pricing_mode: draft.pricing_mode,
         evn_mode: draft.evn_mode,
         evn_marginal_tier: draft.evn_marginal_tier,
-        evn_tiers_vnd: draft.evn_tiers_vnd,
+        tiers: draft.evn_tiers_vnd ?? DEFAULT_TIERS,
         evn_vat_pct: draft.evn_vat_pct,
-        fixed_rate_vnd: draft.fixed_rate_vnd,
+        fixed_rate: draft.fixed_rate_vnd,
         adapter_factor: draft.adapter_factor,
         platform_base_w: draft.platform_base_w,
-      });
+        currency_code: draft.currency_code,
+        currency_symbol: draft.currency_symbol,
+        currency_decimals: draft.currency_decimals,
+      };
+      const res = await saveSettings(body);
       setDraft(res.settings);
       setDirty(false);
-      notify("success", "Tariff, adapter factor and platform base saved to SQLite.");
+      notify("success", "Tariff, currency, adapter factor and platform base saved to SQLite.");
       onRefresh();
     } catch (e) {
       notify("danger", `Save failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -130,16 +164,29 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
   const energy = stats?.energy;
   const wall = stats?.wall_w ?? stats?.power?.wall_w ?? 0;
 
+  // Stored history and cost cards are priced by the *saved* tariff, the
+  // simulator and previews by the draft one.
+  const serverCurrency: Currency = useMemo(
+    () => currencyOf(stats?.settings ?? energy ?? stats),
+    [stats, energy],
+  );
+  const draftCurrency: Currency = useMemo(() => currencyOf(draft), [draft]);
+  const draftDecimals = draftCurrency.decimals;
+
+  const todayCost = energy?.today_cost ?? energy?.today_vnd;
+  const monthCost = energy?.month_cost ?? energy?.month_vnd;
+  const proj30Cost = energy?.projected_30d_cost ?? energy?.proj30_vnd;
+
   const sim = useMemo(() => {
-    if (!draft) return { baseKwh: 0, baseVnd: 0, extraKwh: 0, extraVnd: 0 };
+    if (!draft) return { baseKwh: 0, baseCost: 0, extraKwh: 0, extraCost: 0 };
     const avgDaily = energy?.avg_daily_kwh && energy.avg_daily_kwh > 0 ? energy.avg_daily_kwh : (wall * 24) / 1000;
     const baseKwh = avgDaily * 30;
     const extraKwh = (extraW * 24 * 30) / 1000;
     return {
       baseKwh,
-      baseVnd: calcVnd(draft, baseKwh),
+      baseCost: calcCost(draft, baseKwh),
       extraKwh,
-      extraVnd: calcVnd(draft, baseKwh + extraKwh) - calcVnd(draft, baseKwh),
+      extraCost: calcCost(draft, baseKwh + extraKwh) - calcCost(draft, baseKwh),
     };
   }, [draft, energy, wall, extraW]);
 
@@ -149,9 +196,11 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
     () => daily.map((d) => ({ day: d.day.slice(5), kWh: Number(d.kwh.toFixed(4)) })),
     [daily],
   );
-  const vndRows = useMemo(
-    () => daily.map((d) => ({ day: d.day.slice(5), VND: Math.round(d.vnd) })),
-    [daily],
+  // `vnd` is the whole-unit legacy value (0 for anything under 1.00 USD/EUR),
+  // so the decimal-preserving `cost` field is what the chart must plot.
+  const costRows = useMemo(
+    () => daily.map((d) => ({ day: d.day.slice(5), cost: Number(dailyCost(d).toFixed(Math.max(serverCurrency.decimals, 2))) })),
+    [daily, serverCurrency.decimals],
   );
 
   return (
@@ -160,18 +209,18 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
         <Metric
           label="Today"
           value={fmtKwh(energy?.today_kwh)}
-          sub={`${fmtVnd(energy?.today_vnd)}${energy?.today_scale ? ` · scaled ×${fmtNum(energy.today_scale, 1)}` : ""}`}
+          sub={`${money(todayCost, serverCurrency)}${energy?.today_scale ? ` · scaled ×${fmtNum(energy.today_scale, 1)}` : ""}`}
           accent="primary"
         />
         <Metric
           label="This month"
           value={fmtKwh(energy?.month_kwh)}
-          sub={`${fmtVnd(energy?.month_vnd)} · ${energy?.month ?? "—"}`}
+          sub={`${money(monthCost, serverCurrency)} · ${energy?.month ?? "—"}`}
         />
         <Metric
           label="30-day projection"
           value={fmtKwh(energy?.proj30_kwh)}
-          sub={`${fmtVnd(energy?.proj30_vnd)} · ${fmtNum(energy?.avg_daily_kwh, 3)} kWh/day average`}
+          sub={`${money(proj30Cost, serverCurrency)} · ${fmtNum(energy?.avg_daily_kwh, 3)} kWh/day average`}
         />
       </div>
 
@@ -196,8 +245,8 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
           {histErr ? <Callout variant="warning" title="Daily history unavailable" description={histErr} /> : null}
           {daily.length === 0 ? (
             <div className="hint-box">
-              No completed days stored yet. The collector rolls a day into <span className="mono">hist.daily</span> at
-              midnight Vietnam time.
+              No completed days stored yet. The collector rolls a day into <span className="mono">hist.daily</span> at local
+              midnight.
             </div>
           ) : (
             <div className="grid grid-2">
@@ -211,10 +260,17 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
               </div>
               <div className="chart-block">
                 <div className="chart-title">
-                  <PlugZap size={14} /> Cost per day (VND)
+                  <PlugZap size={14} /> Cost per day ({serverCurrency.code || "cost"})
                 </div>
                 <div className="chart-wrap">
-                  <BarChart data={vndRows} categoryKey="day" height={240} yAxisLabel="VND" grid isAnimationActive={false} />
+                  <BarChart
+                    data={costRows}
+                    categoryKey="day"
+                    height={240}
+                    yAxisLabel={serverCurrency.code || ""}
+                    grid
+                    isAnimationActive={false}
+                  />
                 </div>
               </div>
             </div>
@@ -234,7 +290,7 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
                   <tr key={d.day}>
                     <td className="mono">{d.day}</td>
                     <td className="mono">{d.kwh.toFixed(4)}</td>
-                    <td className="mono">{fmtVnd(d.vnd)}</td>
+                    <td className="mono">{moneyExact(dailyCost(d), serverCurrency)}</td>
                     <td className="mono small">{d.pricing_mode ?? "—"}</td>
                   </tr>
                 ))}
@@ -254,8 +310,8 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
       <Card variant="card" width="full">
         <CardHeader
           icon={<PlugZap size={18} />}
-          title="Vietnam electricity calculator"
-          subtitle="EVN 6-tier progressive or marginal pricing, or a flat rate — persisted through POST /api/settings"
+          title="Tariff, currency & presets"
+          subtitle="Currency-aware pricing (any code, symbol and precision) persisted through POST /api/settings"
           actions={
             <Button
               size="small"
@@ -275,47 +331,83 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
             <>
               <div className="grid grid-3">
                 <label className="field">
-                  <span>Pricing mode</span>
-                  <Select value={draft.pricing_mode} onValueChange={(v: string) => patch({ pricing_mode: v as Settings["pricing_mode"] })}>
+                  <span>Preset</span>
+                  <Select value={draft.preset || "custom"} onValueChange={(v: string) => applyPreset(v)}>
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="evn">EVN tariff (6 tiers)</SelectItem>
-                      <SelectItem value="fixed">Fixed rate</SelectItem>
+                      {CURRENCY_PRESETS.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.label}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </label>
                 <label className="field">
-                  <span>EVN tier mode</span>
+                  <span>Currency code</span>
+                  <Input
+                    value={draft.currency_code}
+                    maxLength={8}
+                    placeholder="USD"
+                    onChange={(e) => patch({ currency_code: e.target.value.toUpperCase(), preset: "custom" })}
+                  />
+                </label>
+                <label className="field">
+                  <span>Symbol</span>
+                  <Input
+                    value={draft.currency_symbol}
+                    maxLength={8}
+                    placeholder="$"
+                    onChange={(e) => patch({ currency_symbol: e.target.value, preset: "custom" })}
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-3">
+                <label className="field">
+                  <span>Decimals</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={4}
+                    step={1}
+                    value={draft.currency_decimals}
+                    onChange={(e) => patch({ currency_decimals: Number(e.target.value), preset: "custom" })}
+                  />
+                </label>
+                <label className="field">
+                  <span>Pricing mode</span>
                   <Select
-                    value={draft.evn_mode}
-                    onValueChange={(v: string) => patch({ evn_mode: v as Settings["evn_mode"] })}
-                    disabled={draft.pricing_mode !== "evn"}
+                    value={draft.pricing_mode}
+                    onValueChange={(v: string) =>
+                      patch({ pricing_mode: v as Settings["pricing_mode"], preset: "custom" })
+                    }
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="progressive">Progressive (block tiers)</SelectItem>
-                      <SelectItem value="marginal">Marginal (single tier)</SelectItem>
+                      <SelectItem value="evn">Six-tier tariff</SelectItem>
+                      <SelectItem value="fixed">Fixed rate</SelectItem>
                     </SelectContent>
                   </Select>
                 </label>
                 <label className="field">
-                  <span>{draft.pricing_mode === "fixed" ? "Fixed rate (VND/kWh)" : "Marginal tier"}</span>
+                  <span>{draft.pricing_mode === "fixed" ? `Fixed rate (${draftCurrency.symbol}/kWh)` : "Marginal tier"}</span>
                   {draft.pricing_mode === "fixed" ? (
                     <Input
                       type="number"
                       min={0}
-                      step={50}
+                      step={draftDecimals > 0 ? 0.01 : 50}
                       value={draft.fixed_rate_vnd}
-                      onChange={(e) => patch({ fixed_rate_vnd: Number(e.target.value) })}
+                      onChange={(e) => patch({ fixed_rate_vnd: Number(e.target.value), preset: "custom" })}
                     />
                   ) : (
                     <Select
                       value={String(draft.evn_marginal_tier)}
-                      onValueChange={(v: string) => patch({ evn_marginal_tier: Number(v) })}
+                      onValueChange={(v: string) => patch({ evn_marginal_tier: Number(v), preset: "custom" })}
                       disabled={draft.evn_mode !== "marginal"}
                     >
                       <SelectTrigger>
@@ -333,6 +425,29 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
                 </label>
               </div>
 
+              <div className="grid grid-2">
+                <label className="field">
+                  <span>Six-tier mode</span>
+                  <Select
+                    value={draft.evn_mode}
+                    onValueChange={(v: string) => patch({ evn_mode: v as Settings["evn_mode"], preset: "custom" })}
+                    disabled={draft.pricing_mode !== "evn"}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="progressive">Progressive (block tiers)</SelectItem>
+                      <SelectItem value="marginal">Marginal (single tier for all kWh)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </label>
+                <div className="hint-box">
+                  {presetById(draft.preset || "custom")?.note ?? "Custom tariff"} · formats as{" "}
+                  <span className="mono">{money(1234.5, draftCurrency)}</span>
+                </div>
+              </div>
+
               <div className="tier-grid">
                 {(draft.evn_tiers_vnd ?? DEFAULT_TIERS).map((rate, i) => (
                   <label className="field" key={TIER_LABELS[i]}>
@@ -342,7 +457,7 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
                     <Input
                       type="number"
                       min={0}
-                      step={10}
+                      step={draftDecimals > 0 ? 0.01 : 10}
                       value={rate}
                       disabled={draft.pricing_mode !== "evn"}
                       onChange={(e) => patchTier(i, Number(e.target.value))}
@@ -361,7 +476,7 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
                     step={0.5}
                     value={draft.evn_vat_pct}
                     disabled={draft.pricing_mode !== "evn"}
-                    onChange={(e) => patch({ evn_vat_pct: Number(e.target.value) })}
+                    onChange={(e) => patch({ evn_vat_pct: Number(e.target.value), preset: "custom" })}
                   />
                 </label>
                 <label className="field">
@@ -411,20 +526,25 @@ export default function Energy({ stats, onRefresh, notify }: Props) {
                 rightContent="100 W"
               />
               <div className="grid grid-4">
-                <Metric label="Baseline 30d" value={fmtKwh(sim.baseKwh)} sub={fmtVnd(sim.baseVnd)} />
+                <Metric label="Baseline 30d" value={fmtKwh(sim.baseKwh)} sub={money(sim.baseCost, draftCurrency)} />
                 <Metric
                   label={`With +${extraW} W`}
                   value={fmtKwh(sim.baseKwh + sim.extraKwh)}
-                  sub={fmtVnd(sim.baseVnd + sim.extraVnd)}
+                  sub={money(sim.baseCost + sim.extraCost, draftCurrency)}
                 />
                 <Metric label="Extra per month" value={fmtKwh(sim.extraKwh)} sub="kWh added" />
-                <Metric label="Extra cost" value={fmtVnd(sim.extraVnd)} sub="per month, all-in" accent="warning" />
+                <Metric
+                  label="Extra cost"
+                  value={money(sim.extraCost, draftCurrency)}
+                  sub="per month, all-in"
+                  accent="warning"
+                />
               </div>
 
               <SwitchGroup variant="card">
                 <SwitchItem
-                  label="Tariff changes are not saved yet"
-                  description={dirty ? "Press Save settings to persist to SQLite" : "Everything is in sync with the backend"}
+                  label={dirty ? "Changes are not saved yet" : "Tariff and currency are in sync"}
+                  description={dirty ? "Press Save settings to persist to SQLite" : "Everything matches the backend"}
                   checked={!dirty}
                   onChange={() => undefined}
                   disabled

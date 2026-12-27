@@ -144,8 +144,14 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         match app.tab {
             0 => " Live power, network, disk I/O and 24-hour history",
             1 => " s spin down HDD (confirm) | f non-waking SMART refresh",
-            2 => " / filter | Up/Down processes | c/g sort | j/k service | l logs | Enter/x restart | u/d start/stop",
-            3 => " m mode | t/T tier/rate | b/B base +/-0.5 W | +/- extra load 5 W",
+            2 => {
+                if app.bottom_view() == app::BottomView::Docker {
+                    " / filter | Up/Down processes | K SIGTERM | j/k containers | u start d stop Enter restart | l logs | v services"
+                } else {
+                    " / filter | Up/Down processes | K SIGTERM | c/g sort | j/k services | l logs | u/d/Enter | v docker"
+                }
+            }
+            3 => " m mode | P preset | W test webhook | t/T tier or rate (+500 VND / +0.01 USD) | b/B base +/-0.5 W | +/- extra load",
             _ => "",
         }
     };
@@ -350,15 +356,22 @@ fn dual_spark(frame: &mut Frame, area: Rect, title: &str, series: &[(&str, &[f64
 // Tab 2: Hardware.
 
 fn hardware(frame: &mut Frame, app: &App, area: Rect) {
-    let rows = Layout::vertical([Constraint::Length(5), Constraint::Length(7), Constraint::Min(7)]).split(area);
+    let rows = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Length(3),
+        Constraint::Length(7),
+        Constraint::Min(4),
+    ])
+    .split(area);
     let stats = app.stats_ref();
     let cpu = stats.map(|stats| stats.cpu.clone()).unwrap_or_default();
     let top = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(rows[0]);
     let cpu_title = if cpu.model.is_empty() { "CPU".into() } else { format!("CPU | {}", cpu.model) };
     gauge(frame, top[0], &cpu_title, cpu.pct.unwrap_or(0.0) / 100.0, &format!("{:.1}% | load {:.2}/{:.2}/{:.2}", cpu.pct.unwrap_or(0.0), cpu.load1.unwrap_or(0.0), cpu.load5.unwrap_or(0.0), cpu.load15.unwrap_or(0.0)), ACC);
     gauge(frame, top[1], "RAM", cpu.ram_pct.unwrap_or(0.0) / 100.0, &format!("{:.1}% | {} / {}", cpu.ram_pct.unwrap_or(0.0), app::fmt_mb(cpu.ram_used_mb), app::fmt_mb(cpu.ram_total_mb)), ACC2);
+    core_bars(frame, &cpu.cores, rows[1]);
 
-    let middle = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(rows[1]);
+    let middle = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(rows[2]);
     let temps = stats.map(|stats| stats.temps.clone()).unwrap_or_default();
     let gpu = stats.map(|stats| stats.gpu.clone()).unwrap_or_default();
     let battery = stats.map(|stats| stats.battery.clone()).unwrap_or_default();
@@ -391,9 +404,67 @@ fn hardware(frame: &mut Frame, app: &App, area: Rect) {
     ];
     frame.render_widget(Paragraph::new(battery_lines).block(panel("Battery")), middle[2]);
 
-    let storage = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(rows[2]);
+    let storage = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(rows[3]);
     disk_panel(frame, app, "ssd", storage[0]);
     disk_panel(frame, app, "hdd", storage[1]);
+}
+
+/// Compact per-core utilization strip: `C0 ||||.... 42%` per core, side by side.
+fn core_bars(frame: &mut Frame, cores: &[f64], area: Rect) {
+    if area.height < 3 {
+        return;
+    }
+    let title = if cores.is_empty() {
+        "Per-Core Utilization".to_string()
+    } else {
+        format!("Per-Core Utilization | {} cores | C0..C{}", cores.len(), cores.len() - 1)
+    };
+    let block = panel(&title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if cores.is_empty() {
+        frame.render_widget(Paragraph::new(" no per-core data").style(Style::default().fg(DIM)), inner);
+        return;
+    }
+    if inner.width == 0 {
+        return;
+    }
+    let count = cores.len();
+    let constraints: Vec<Constraint> = (0..count).map(|_| Constraint::Ratio(1, count as u32)).collect();
+    let columns = Layout::horizontal(constraints).split(inner);
+    for (index, pct) in cores.iter().enumerate() {
+        let cell = columns[index];
+        if cell.width == 0 {
+            continue;
+        }
+        let width = cell.width as usize;
+        let color = core_color(*pct);
+        let label = if width >= 6 { format!("C{index} ") } else { String::new() };
+        let value = if width >= 9 { format!("{:>4}", format!("{:.0}%", pct.clamp(0.0, 100.0))) } else { String::new() };
+        let bar_width = width.saturating_sub(label.chars().count() + value.chars().count()).max(1);
+        let filled = (((pct.clamp(0.0, 100.0) / 100.0) * bar_width as f64).round() as usize).min(bar_width);
+        let mut spans = Vec::new();
+        if !label.is_empty() {
+            spans.push(Span::styled(label, Style::default().fg(DIM)));
+        }
+        spans.push(Span::styled("|".repeat(filled), Style::default().fg(color)));
+        spans.push(Span::styled(".".repeat(bar_width - filled), Style::default().fg(BORDER)));
+        if !value.is_empty() {
+            spans.push(Span::styled(value, Style::default().fg(color)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), cell);
+    }
+}
+
+fn core_color(pct: f64) -> Color {
+    let pct = pct.clamp(0.0, 100.0);
+    if pct >= 85.0 {
+        BAD
+    } else if pct >= 60.0 {
+        WARN
+    } else {
+        GOOD
+    }
 }
 
 fn key_value(key: &str, value: &str, color: Color) -> Line<'static> {
@@ -505,9 +576,18 @@ fn processes(frame: &mut Frame, app: &App, area: Rect) {
         );
     }
 
-    let block = panel("Services | j/k or Left/Right select | l logs");
-    let inner = block.inner(rows[1]);
-    frame.render_widget(block, rows[1]);
+    match app.bottom_view() {
+        app::BottomView::Docker => docker_panel(frame, app, rows[1]),
+        app::BottomView::Services => services_panel(frame, app, rows[1]),
+    }
+}
+
+fn services_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let hint = if app.docker_visible() { " | v docker" } else { "" };
+    let title = format!("Services | j/k or Left/Right select | l logs | u/d/Enter{hint}");
+    let block = panel(&title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     let services = app.services();
     let lines: Vec<Line> = services
         .iter()
@@ -544,6 +624,59 @@ fn processes(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// Container list shown when the host exposes a Docker socket (`v` toggles).
+fn docker_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let docker = app.docker();
+    let (running, count) = docker.map(|docker| (docker.running, docker.count)).unwrap_or((0, 0));
+    let title = format!(
+        "Docker Containers | {running}/{count} running | j/k select | u start d stop Enter restart | l logs | v services"
+    );
+    let block = panel(&title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let containers = app.containers();
+    if containers.is_empty() {
+        frame.render_widget(Paragraph::new(" No containers reported").style(Style::default().fg(DIM)), inner);
+        return;
+    }
+    let available = inner.height as usize;
+    let start = if available > 0 && app.docker_sel >= available { app.docker_sel + 1 - available } else { 0 };
+    let lines: Vec<Line> = containers
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(available)
+        .map(|(index, container)| {
+            let selected = index == app.docker_sel;
+            let style = if selected {
+                Style::default().bg(ACC2).fg(DARK).add_modifier(Modifier::BOLD)
+            } else if container.is_running() {
+                Style::default().fg(FG)
+            } else {
+                Style::default().fg(DIM)
+            };
+            let cpu = container.cpu_pct.map_or("-".to_string(), |pct| format!("{pct:.1}%"));
+            let mem = if container.mem_mb.is_some() { app::fmt_mb(container.mem_mb) } else { "-".to_string() };
+            Line::from(vec![
+                Span::styled(if selected { " > " } else { "   " }, Style::default().fg(ACC2)),
+                Span::styled(
+                    format!(
+                        "{} {:<18} {:<20} {:<9} {:>7} {:>9}",
+                        if container.is_running() { "*" } else { "-" },
+                        clip(&container.name, 18),
+                        clip(&container.image, 20),
+                        clip(&container.state, 9),
+                        cpu,
+                        mem
+                    ),
+                    style,
+                ),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn logs_popup(frame: &mut Frame, view: &app::LogView, area: Rect) {
     let rect = centered(area, (area.width * 9 / 10).max(40), (area.height * 4 / 5).max(10));
     frame.render_widget(Clear, rect);
@@ -559,12 +692,23 @@ fn energy(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(" Loading energy data...").block(panel("Energy & Billing")), area);
         return;
     };
-    let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(10)]).split(area);
+    let rows = Layout::vertical([Constraint::Length(7), Constraint::Min(10)]).split(area);
     let energy = &stats.energy;
+    let currency = app.currency();
+    let code = if currency.code.is_empty() { "currency".to_string() } else { currency.code.clone() };
     let summary = vec![
-        billing_line("Today", energy.today_kwh, energy.today_vnd),
-        billing_line("This Month", energy.month_kwh, energy.month_vnd),
-        billing_line("30-Day Projected", energy.proj30_kwh, energy.proj30_vnd),
+        billing_line("Today", energy.today_kwh, energy.today_cost, &currency),
+        billing_line("This Month", energy.month_kwh, energy.month_cost, &currency),
+        billing_line("30-Day Projected", energy.proj30_kwh, energy.projected_30d_cost, &currency),
+        Line::from(vec![
+            Span::styled(" Preset ", Style::default().fg(DIM)),
+            Span::styled(format!("{:<9} [P]", stats.settings.preset), Style::default().fg(ACC2).add_modifier(Modifier::BOLD)),
+            Span::styled(" Currency ", Style::default().fg(DIM)),
+            Span::styled(
+                format!("{code} | symbol {} | {} decimals", if currency.symbol.is_empty() { "-" } else { &currency.symbol }, currency.decimals),
+                Style::default().fg(FG),
+            ),
+        ]),
     ];
     frame.render_widget(Paragraph::new(summary).block(panel("Energy Totals")), rows[0]);
 
@@ -573,17 +717,18 @@ fn energy(frame: &mut Frame, app: &App, area: Rect) {
     daily_chart(frame, app, columns[1]);
 }
 
-fn billing_line<'a>(label: &'a str, kwh: f64, cost: f64) -> Line<'a> {
+fn billing_line<'a>(label: &'a str, kwh: f64, cost: f64, currency: &app::Currency) -> Line<'a> {
     Line::from(vec![
         Span::styled(format!(" {label:<17}"), Style::default().fg(DIM)),
         Span::styled(format!("{kwh:>9.3} kWh  "), Style::default().fg(FG).add_modifier(Modifier::BOLD)),
-        Span::styled(app::vnd(cost), Style::default().fg(GOOD).add_modifier(Modifier::BOLD)),
+        Span::styled(currency.money(cost), Style::default().fg(GOOD).add_modifier(Modifier::BOLD)),
     ])
 }
 
 fn billing_controls(frame: &mut Frame, app: &App, settings: &Settings, platform_base: f64, area: Rect) {
+    let currency = app.currency();
     let mode = if settings.pricing_mode == "fixed" {
-        format!("FIXED {} VND/kWh", app::dots(settings.fixed_rate_vnd))
+        format!("FIXED {}/kWh", currency.money(settings.fixed_rate))
     } else if settings.evn_mode == "progressive" {
         "EVN PROGRESSIVE".into()
     } else {
@@ -591,22 +736,46 @@ fn billing_controls(frame: &mut Frame, app: &App, settings: &Settings, platform_
     };
     let mut lines = vec![
         Line::from(vec![Span::styled(" Mode ", Style::default().fg(DIM)), Span::styled(format!("{mode}  [m]"), Style::default().fg(ACC2).add_modifier(Modifier::BOLD))]),
-        Line::from(format!(" [t/T] EVN tier 1..6 or fixed rate +/-500 VND | VAT {:.1}%", settings.evn_vat_pct)),
+        Line::from(format!(
+            " [t/T] EVN tier 1..6 or fixed rate +/-5% | VAT {:.1}% | P cycle preset",
+            settings.evn_vat_pct
+        )),
         Line::from(vec![
             Span::styled(" Platform Base ", Style::default().fg(DIM)),
             Span::styled(format!("{platform_base:.1} W  [b/B +/-0.5 W, 0..50]"), Style::default().fg(ACC).add_modifier(Modifier::BOLD)),
         ]),
-        Line::from(format!(" Adapter x{:.2} | marginal {} VND/kWh", settings.adapter_factor, app::dots(App::marginal_rate(settings)))),
+        Line::from(format!(
+            " Adapter x{:.2} | marginal {}/kWh",
+            settings.adapter_factor,
+            currency.money(App::marginal_rate(settings))
+        )),
         Line::from(vec![
             Span::styled(" Extra Load ", Style::default().fg(DIM)),
-            Span::styled(format!("+{} W [+/-] | +{} VND/month | total {}", app.extra_w, app::dots(app.extra_vnd_month()), app::vnd(app.projected_month_vnd())), Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(
+                    "+{} W [+/-] | +{}/month | total {}",
+                    app.extra_w,
+                    currency.money(app.extra_cost_month()),
+                    currency.money(app.projected_month_cost())
+                ),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(Span::styled(" EVN 6-tier breakdown (usage @ rate = pre-VAT cost)", Style::default().fg(DIM).add_modifier(Modifier::BOLD))),
     ];
     for (tier, used, cost) in App::evn_breakdown(settings, app.stats_ref().map(|stats| stats.energy.proj30_kwh).unwrap_or(0.0)) {
         let rate = settings.evn_tiers_vnd.get(tier - 1).copied().unwrap_or(0.0);
-        lines.push(Line::from(format!(" T{tier}: {used:7.3} kWh @ {} = {} VND", app::dots(rate), app::dots(cost))));
+        lines.push(Line::from(format!(" T{tier}: {used:7.3} kWh @ {} = {}", currency.money(rate), currency.money(cost))));
     }
+    lines.push(Line::from(vec![
+        Span::styled(" Alerts ", Style::default().fg(DIM)),
+        Span::styled(app.threshold_line(), Style::default().fg(WARN)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" Webhooks ", Style::default().fg(DIM)),
+        Span::styled(app.webhook_line().replace("Webhooks: ", ""), Style::default().fg(ACC2)),
+        Span::styled("  [W test]", Style::default().fg(DIM)),
+    ]));
     frame.render_widget(Paragraph::new(lines).block(panel("Interactive Billing")), area);
 }
 
@@ -623,15 +792,18 @@ fn daily_chart(frame: &mut Frame, app: &App, area: Rect) {
             Bar::default()
                 .label(Line::from(day.day.get(5..).unwrap_or(&day.day).to_string()))
                 .value((day.kwh * 1000.0).round() as u64)
-                .text_value(format!("{:.3} kWh | {} VND", day.kwh, app::dots(day.vnd)))
+                // ratatui drops a `text_value` wider than the bar, so keep it to
+                // the cost alone (the bars themselves are Wh, see the title).
+                .text_value(app.money(day.cost_value()))
                 .style(Style::default().fg(ACC))
                 .value_style(Style::default().fg(FG).add_modifier(Modifier::BOLD))
         })
         .collect();
+    let chart_title = format!("Daily Energy Bar Chart (bar = Wh, label = {} cost)", app.currency().code);
     let group = BarGroup::default().bars(&bars);
     frame.render_widget(
         BarChart::default()
-            .block(panel("Daily Energy Bar Chart (Wh; labels show kWh & VND)"))
+            .block(panel(&chart_title))
             .data(group)
             .bar_width(7)
             .bar_gap(2)
@@ -644,7 +816,7 @@ fn daily_chart(frame: &mut Frame, app: &App, area: Rect) {
 // Global help overlay.
 
 fn help_popup(frame: &mut Frame, area: Rect) {
-    let rect = centered(area, 78, 22);
+    let rect = centered(area, 84, 26);
     frame.render_widget(Clear, rect);
     let lines = vec![
         Line::from(Span::styled("GLOBAL", Style::default().fg(ACC).add_modifier(Modifier::BOLD))),
@@ -654,16 +826,20 @@ fn help_popup(frame: &mut Frame, area: Rect) {
         Line::from(Span::styled("[1] OVERVIEW", Style::default().fg(ACC).add_modifier(Modifier::BOLD))),
         Line::from(" Live power, alerts, network/disk throughput, and 24-hour charts"),
         Line::from(Span::styled("[2] HARDWARE", Style::default().fg(ACC).add_modifier(Modifier::BOLD))),
-        Line::from(" s spin down HDD [y/N] | f non-waking SMART refresh"),
+        Line::from(" per-core mini bars (C0..Cn) | s spin down HDD [y/N] | f SMART refresh"),
         Line::from(Span::styled("[3] PROCESSES & SERVICES", Style::default().fg(ACC).add_modifier(Modifier::BOLD))),
         Line::from(" / live name/user search | Enter lock | Esc clear | c/g CPU/RAM sort"),
         Line::from(" Up/Down/PgUp/PgDn or mouse wheel scroll processes"),
-        Line::from(" Left/Right or j/k select service | l open live service logs"),
-        Line::from(" Enter/x restart | u start | d stop (manageable services only)"),
+        Line::from(" K SIGTERM selected process [y/N]"),
+        Line::from(" Left/Right or j/k select row | l open live logs (docker:<id> in Docker view)"),
+        Line::from(" v toggle Services <-> Docker containers (Docker hosts only)"),
+        Line::from(" Enter/x restart | u start | d stop (services: manageable only)"),
         Line::from(" R reboot | P shutdown (all actions require [y/N] confirmation)"),
         Line::from(Span::styled("[4] ENERGY & BILLING", Style::default().fg(ACC).add_modifier(Modifier::BOLD))),
-        Line::from(" m EVN/fixed | t/T tier or +/-500 VND | b/B base +/-0.5 W"),
-        Line::from(" +/- extra-load simulator, 0..100 W in 5 W steps"),
+        Line::from(" m EVN/fixed | P or c cycle preset (evn_vn..uk_cap, saved)"),
+        Line::from(" t/T EVN tier | fixed rate +500 VND, +0.01 USD/EUR/GBP (matches decimals)"),
+        Line::from(" b/B base +/-0.5 W | +/- extra load 0..100 W"),
+        Line::from(" W send one test notification to the configured webhook"),
         Line::from(Span::styled("LOG POPUP", Style::default().fg(ACC).add_modifier(Modifier::BOLD))),
         Line::from(" Up/Down/PgUp/PgDn/Home/End or mouse wheel | r refresh | Esc/q close"),
         Line::from(Span::styled(" Press Esc, ? or q to close this help", Style::default().fg(WARN).add_modifier(Modifier::BOLD))),
@@ -756,7 +932,41 @@ mod tests {
         app.show_help = true;
         let text = screen(80, 24, &app);
         assert!(text.contains("Keyboard Help"));
-        assert!(text.contains("EXTRA") || text.contains("Extra Load") || text.contains("extra-load"));
+        assert!(text.contains("SIGTERM") && text.contains("preset"));
+    }
+
+    #[test]
+    fn hardware_shows_per_core_mini_bars() {
+        let mut app = fixture_app();
+        app.tab = 1;
+        for (width, height) in [(80, 24), (120, 40), (200, 60)] {
+            let text = screen(width, height, &app);
+            assert!(text.contains("Per-Core"), "per-core panel missing at {width}x{height}");
+            assert!(text.contains("C0") && text.contains("C7"), "core labels missing at {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn docker_view_only_appears_when_the_socket_is_available() {
+        let mut app = fixture_app();
+        app.tab = 2;
+        let text = screen(100, 30, &app);
+        assert!(text.contains("Services |") && !text.contains("Docker Containers"));
+        app.toggle_bottom_view();
+        assert_eq!(app.bottom_view(), app::BottomView::Services);
+        assert!(app.toast_message().unwrap_or_default().contains("unavailable"));
+
+        let docker: crate::api::DockerStats =
+            serde_json::from_str(crate::api::fixtures::DOCKER_FIXTURE).unwrap();
+        app.stats.as_mut().unwrap().docker = docker;
+        app.toggle_bottom_view();
+        assert_eq!(app.bottom_view(), app::BottomView::Docker);
+        for (width, height) in [(80, 24), (100, 30), (200, 60)] {
+            let text = screen(width, height, &app);
+            assert!(text.contains("Docker Containers"), "docker panel missing at {width}x{height}");
+            assert!(text.contains("nginx:alpine"), "container image missing at {width}x{height}");
+        }
+        assert!(app.selected_container().is_some());
     }
 
     #[test]
@@ -781,6 +991,45 @@ mod tests {
         app.confirm = None;
         app.toast("Settings saved", false);
         assert!(screen(80, 24, &app).contains("Settings saved"));
+    }
+
+
+    #[test]
+    fn daily_bars_print_usd_costs_with_cents() {
+        let mut app = fixture_app();
+        {
+            let stats = app.stats.as_mut().unwrap();
+            stats.currency_code = "USD".into();
+            stats.currency_symbol = "$".into();
+            stats.currency_decimals = 2;
+            stats.energy.currency_code = "USD".into();
+            stats.energy.currency_symbol = "$".into();
+            stats.energy.currency_decimals = 2;
+        }
+        app.hist = Some(serde_json::from_str(crate::api::fixtures::USD_HISTORY_FIXTURE).unwrap());
+        app.tab = 3;
+        for (width, height) in [(120u16, 40u16), (200, 60)] {
+            // `vnd` rounds to 0 for these rows; only the `cost` field keeps cents.
+            let text = screen(width, height, &app);
+            assert!(text.contains("$0.06"), "daily bar label lost the cents at {width}x{height}");
+            assert!(text.contains("$0.11"), "daily bar label lost the cents at {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn money_follows_the_server_currency() {
+        assert_eq!(app::money(22_269.0, "VND", 0), "22,269 VND");
+        assert_eq!(app::money(1234.5, "$", 2), "$1,234.50");
+        assert_eq!(app::money(-5.0, "€", 2), "-€5.00");
+        assert_eq!(app::money(0.0, "", 2), "0.00");
+        let mut app = fixture_app();
+        assert_eq!(app.currency().code, "VND");
+        assert_eq!(app.currency().decimals, 0);
+        assert_eq!(app.money(27.0), "27 VND");
+        app.stats.as_mut().unwrap().currency_code = "USD".into();
+        app.stats.as_mut().unwrap().currency_symbol = "$".into();
+        app.stats.as_mut().unwrap().currency_decimals = 2;
+        assert_eq!(app.money(27.4), "$27.40");
     }
 
     #[test]

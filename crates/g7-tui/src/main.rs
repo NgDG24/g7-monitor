@@ -18,6 +18,7 @@ use app::App;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Default)]
 struct Args {
     once: bool,
     help: bool,
@@ -28,22 +29,6 @@ struct Args {
     logs: Option<String>,
     lines: Option<u32>,
     csv: bool,
-}
-
-impl Default for Args {
-    fn default() -> Self {
-        Self {
-            once: false,
-            help: false,
-            version: false,
-            url: None,
-            token: None,
-            interval: None,
-            logs: None,
-            lines: None,
-            csv: false,
-        }
-    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -121,14 +106,17 @@ GLOBAL KEYS:
 
 TAB KEYS:
     [1] Overview: live power, network/disk throughput, and 24-hour charts
-    [2] Hardware: s spin down HDD [y/N], f non-waking SMART refresh
+    [2] Hardware: per-core mini bars; s spin down HDD [y/N], f SMART refresh
     [3] Processes & Services:
         / live search; Enter locks; Esc clears; Up/Down scroll; c/g CPU/RAM sort
-        Left/Right or j/k select service; l logs; Enter/x restart; u/d start/stop
-        R/P reboot/shutdown; service and power actions require [y/N] confirmation
+        K SIGTERM selected process [y/N]
+        Left/Right or j/k select row; l logs; Enter/x restart; u/d start/stop
+        v toggle Services <-> Docker containers (Docker hosts only)
+        R/P reboot/shutdown; every action requires [y/N] confirmation
     [4] Energy & Billing:
-        m EVN/fixed; t/T tier or fixed rate +/-500 VND
-        b/B platform base +/-0.5 W; +/- extra load, 0..100 W in 5 W steps
+        m EVN/fixed; P or c cycle preset (evn_vn..uk_cap, saved server side)
+        t/T tier or +/-5%; b/B platform base +/-0.5 W; +/- extra load 0..100 W
+        W send one test notification to the configured webhook
         Log popup: Up/Down/PgUp/PgDn or mouse wheel, r refresh, Esc/q close
 
 ENVIRONMENT:

@@ -5,13 +5,76 @@
 
 use serde_json::{json, Value};
 
-pub const CPU_TEMP_WARN_C: f64 = 80.0;
+/// A critical temperature sits this far above the configured warning level.
+pub const TEMP_CRIT_OFFSET_C: f64 = 10.0;
+/// A critical fill level sits this far above the configured warning level.
+pub const DISK_CRIT_OFFSET_PCT: f64 = 10.0;
+
 pub const CPU_TEMP_CRIT_C: f64 = 90.0;
-pub const GPU_TEMP_WARN_C: f64 = 80.0;
+/// Default warning level; `alert_cpu_temp_c` overrides it at runtime.
+pub const CPU_TEMP_WARN_C: f64 = CPU_TEMP_CRIT_C - TEMP_CRIT_OFFSET_C;
 pub const GPU_TEMP_CRIT_C: f64 = 90.0;
-pub const DISK_USAGE_WARN_PCT: f64 = 85.0;
+pub const GPU_TEMP_WARN_C: f64 = GPU_TEMP_CRIT_C - TEMP_CRIT_OFFSET_C;
 pub const DISK_USAGE_CRIT_PCT: f64 = 95.0;
+pub const DISK_USAGE_WARN_PCT: f64 = DISK_USAGE_CRIT_PCT - DISK_CRIT_OFFSET_PCT;
 pub const BATTERY_HEALTH_WARN_PCT: f64 = 70.0;
+
+/// Configurable alert thresholds (`alert_cpu_temp_c`, `alert_gpu_temp_c`,
+/// `alert_disk_pct` in the settings).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Thresholds {
+    /// CPU package temperature that raises a warning, in degrees Celsius.
+    pub cpu_temp_c: f64,
+    /// GPU temperature that raises a warning, in degrees Celsius.
+    pub gpu_temp_c: f64,
+    /// Filesystem usage that raises a warning, in percent.
+    pub disk_pct: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Thresholds {
+            cpu_temp_c: CPU_TEMP_WARN_C,
+            gpu_temp_c: GPU_TEMP_WARN_C,
+            disk_pct: DISK_USAGE_WARN_PCT,
+        }
+    }
+}
+
+impl Thresholds {
+    /// Clamp into the ranges the settings form offers, falling back to the
+    /// defaults for non-finite input.
+    pub fn sanitized(self) -> Thresholds {
+        let temp = |v: f64, fallback: f64| {
+            if v.is_finite() {
+                v.clamp(40.0, 105.0)
+            } else {
+                fallback
+            }
+        };
+        Thresholds {
+            cpu_temp_c: temp(self.cpu_temp_c, CPU_TEMP_WARN_C),
+            gpu_temp_c: temp(self.gpu_temp_c, GPU_TEMP_WARN_C),
+            disk_pct: if self.disk_pct.is_finite() {
+                self.disk_pct.clamp(50.0, 99.0)
+            } else {
+                DISK_USAGE_WARN_PCT
+            },
+        }
+    }
+
+    pub fn cpu_crit_c(&self) -> f64 {
+        (self.cpu_temp_c + TEMP_CRIT_OFFSET_C).min(110.0)
+    }
+
+    pub fn gpu_crit_c(&self) -> f64 {
+        (self.gpu_temp_c + TEMP_CRIT_OFFSET_C).min(110.0)
+    }
+
+    pub fn disk_crit_pct(&self) -> f64 {
+        (self.disk_pct + DISK_CRIT_OFFSET_PCT).min(100.0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Alert {
@@ -107,22 +170,22 @@ fn temp_alert(
     }
 }
 
-fn usage_alert(out: &mut Vec<Alert>, id: &str, label: &str, pct: Option<f64>) {
+fn usage_alert(out: &mut Vec<Alert>, id: &str, label: &str, pct: Option<f64>, warn: f64, crit: f64) {
     let Some(p) = pct else { return };
     if !p.is_finite() || p <= 0.0 {
         return;
     }
-    if p >= DISK_USAGE_CRIT_PCT {
+    if p >= crit {
         out.push(Alert::critical(
             id,
             &format!("{label} almost full"),
-            format!("{p:.1}% used (critical from {DISK_USAGE_CRIT_PCT:.0}%)"),
+            format!("{p:.1}% used (critical from {crit:.0}%)"),
         ));
-    } else if p >= DISK_USAGE_WARN_PCT {
+    } else if p >= warn {
         out.push(Alert::warning(
             id,
             &format!("{label} filling up"),
-            format!("{p:.1}% used (warning from {DISK_USAGE_WARN_PCT:.0}%)"),
+            format!("{p:.1}% used (warning from {warn:.0}%)"),
         ));
     }
 }
@@ -154,15 +217,26 @@ fn smart_alert(
     }
 }
 
-/// Evaluate every rule and return the alerts, worst first.
+/// Evaluate every rule with the shipped default thresholds.
+///
+/// Test-only: every production caller goes through [`evaluate_with`] so the
+/// operator's configured limits apply (`/api/stats`, the webhook notifier).
+#[cfg(test)]
 pub fn evaluate(input: &AlertInput) -> Vec<Alert> {
+    evaluate_with(input, &Thresholds::default())
+}
+
+/// Evaluate every rule against the operator's configured thresholds and return
+/// the alerts, worst first.
+pub fn evaluate_with(input: &AlertInput, t: &Thresholds) -> Vec<Alert> {
+    let t = t.sanitized();
     let mut out: Vec<Alert> = Vec::new();
 
-    temp_alert(&mut out, "cpu_temp", "CPU", input.cpu_temp, CPU_TEMP_WARN_C, CPU_TEMP_CRIT_C);
-    temp_alert(&mut out, "gpu_temp", "GPU", input.gpu_temp, GPU_TEMP_WARN_C, GPU_TEMP_CRIT_C);
+    temp_alert(&mut out, "cpu_temp", "CPU", input.cpu_temp, t.cpu_temp_c, t.cpu_crit_c());
+    temp_alert(&mut out, "gpu_temp", "GPU", input.gpu_temp, t.gpu_temp_c, t.gpu_crit_c());
 
-    usage_alert(&mut out, "ssd_usage", "SSD", input.ssd_used_pct);
-    usage_alert(&mut out, "hdd_usage", "HDD", input.hdd_used_pct);
+    usage_alert(&mut out, "ssd_usage", "SSD", input.ssd_used_pct, t.disk_pct, t.disk_crit_pct());
+    usage_alert(&mut out, "hdd_usage", "HDD", input.hdd_used_pct, t.disk_pct, t.disk_crit_pct());
 
     smart_alert(
         &mut out,
@@ -218,7 +292,7 @@ pub fn evaluate(input: &AlertInput) -> Vec<Alert> {
         }
     }
 
-    out.sort_by(|a, b| severity_rank(b.severity).cmp(&severity_rank(a.severity)));
+    out.sort_by_key(|a| std::cmp::Reverse(severity_rank(a.severity)));
     out
 }
 
@@ -349,6 +423,36 @@ mod tests {
         let i = AlertInput::default();
         assert!(evaluate(&i).is_empty());
         assert_eq!(summary(&[]), json!({"warning": 0, "critical": 0, "total": 0}));
+    }
+
+    #[test]
+    fn configured_thresholds_are_honoured() {
+        let t = Thresholds { cpu_temp_c: 70.0, gpu_temp_c: 75.0, disk_pct: 60.0 };
+        let mut i = AlertInput::default();
+        i.cpu_temp = Some(72.0);
+        i.gpu_temp = Some(72.0);
+        i.ssd_used_pct = Some(65.0);
+        let a = evaluate_with(&i, &t);
+        assert_eq!(ids(&a), vec!["cpu_temp", "ssd_usage"]);
+        assert_eq!(a[0].severity, "warning");
+        assert!(a[0].detail.contains("70"), "detail names the configured limit: {}", a[0].detail);
+        // just below the configured warning stays quiet
+        i.cpu_temp = Some(69.9);
+        i.ssd_used_pct = Some(59.9);
+        assert!(evaluate_with(&i, &t).is_empty());
+        // the critical level rides TEMP_CRIT_OFFSET_C above the warning
+        assert_eq!(t.cpu_crit_c(), 80.0);
+        assert_eq!(t.disk_crit_pct(), 70.0);
+    }
+
+    #[test]
+    fn thresholds_are_clamped_before_use() {
+        let t = Thresholds { cpu_temp_c: 500.0, gpu_temp_c: -20.0, disk_pct: f64::NAN }.sanitized();
+        assert_eq!(t.cpu_temp_c, 105.0);
+        assert_eq!(t.gpu_temp_c, 40.0);
+        assert_eq!(t.disk_pct, DISK_USAGE_WARN_PCT);
+        assert_eq!(Thresholds::default().cpu_crit_c(), CPU_TEMP_CRIT_C);
+        assert_eq!(Thresholds::default().disk_crit_pct(), DISK_USAGE_CRIT_PCT);
     }
 
     #[test]

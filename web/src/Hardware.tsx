@@ -19,6 +19,35 @@ type Props = {
   busy: boolean;
 };
 
+/// Green → amber → red as a core heats up with load.
+function coreTone(pct: number): "success" | "warning" | "danger" {
+  if (pct >= 85) return "danger";
+  if (pct >= 60) return "warning";
+  return "success";
+}
+
+/// Compact per-core grid: one labelled micro-bar per logical CPU.
+function CoreGrid({ cores }: { cores: number[] }) {
+  return (
+    <div className="core-grid" role="group" aria-label="Per-core utilisation">
+      {cores.map((raw, i) => {
+        const value = Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0;
+        return (
+          <div className="core" key={i} title={`Core ${i}: ${value.toFixed(1)}%`}>
+            <div className="core-head">
+              <span className="core-label">Core {i}</span>
+              <span className="core-val">{value.toFixed(0)}%</span>
+            </div>
+            <div className="core-bar">
+              <div className={`core-fill core-${coreTone(value)}`} style={{ width: `${value}%` }} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /// A sleeping drive must never look unhealthy: cached PASSED stays green,
 /// only UNKNOWN is amber and FAILED is red.
 function smartTone(health: string | null | undefined) {
@@ -53,6 +82,8 @@ export default function Hardware({ stats, onAction, busy }: Props) {
   const temps = stats?.temps;
   const battery = stats?.battery;
   const disks = stats?.disks ?? [];
+  const cores = stats?.cpu?.cores ?? [];
+  const fanRpm = temps?.fan_rpm ?? null;
 
   const sensors: { label: string; value: string }[] = [
     { label: "CPU package", value: `${fmtNum(temps?.cpu ?? stats?.cpu_temp, 1)} °C` },
@@ -62,7 +93,7 @@ export default function Hardware({ stats, onAction, busy }: Props) {
     { label: "Wi-Fi card", value: `${fmtNum(temps?.wifi, 1)} °C` },
     { label: "Ambient", value: `${fmtNum(temps?.ambient, 1)} °C` },
     { label: "SSD (sysfs)", value: `${fmtNum(temps?.ssd_sysfs, 1)} °C` },
-    { label: "Fan", value: temps?.fan_rpm == null ? "Not exposed" : `${fmtInt(temps.fan_rpm)} RPM` },
+    { label: "Fan", value: fanRpm == null ? "Not exposed" : `${fmtInt(fanRpm)} RPM` },
   ];
 
   return (
@@ -76,6 +107,15 @@ export default function Hardware({ stats, onAction, busy }: Props) {
               <span className="small muted">utilisation</span>
             </div>
             <Bar pct={cpu?.pct} />
+            {cores.length > 0 ? (
+              <>
+                <div className="row-tight spread">
+                  <span className="small muted">Per-core utilisation</span>
+                  <span className="small muted mono">{cores.length} logical cores</span>
+                </div>
+                <CoreGrid cores={cores} />
+              </>
+            ) : null}
             <Separator />
             <div className="kv-grid">
               <KeyValue k="Load 1m" v={fmtNum(cpu?.load1, 2)} />
@@ -132,9 +172,11 @@ export default function Hardware({ stats, onAction, busy }: Props) {
                 <KeyValue key={s.label} k={s.label} v={s.value} />
               ))}
             </div>
-            <div className="hint-inline">
-              <Fan size={13} /> Fan tachometer is not exposed on this laptop chassis.
-            </div>
+            {fanRpm == null ? (
+              <div className="hint-inline">
+                <Fan size={13} /> Fan tachometer is not exposed on this chassis.
+              </div>
+            ) : null}
           </div>
         </Card>
 

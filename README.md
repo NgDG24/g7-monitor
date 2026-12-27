@@ -6,6 +6,9 @@
 
 **Self-hosted telemetry for a small Linux home server — wall power, thermals, disks, network and the electricity bill, in one ~5.5 MB Rust binary.**
 
+![CI](https://github.com/NgDG24/g7-monitor/actions/workflows/ci.yml/badge.svg)
+![Release](https://img.shields.io/github/v/release/NgDG24/g7-monitor?style=flat-square&color=34d399)
+
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![React + OpenUI](https://img.shields.io/badge/React%2019-OpenUI-61DAFB?logo=react&logoColor=white)](https://github.com/openui)
 [![Ratatui](https://img.shields.io/badge/TUI-Ratatui-ff8c00)](https://ratatui.rs)
@@ -25,6 +28,14 @@
 `g7-monitor` samples wall power (Intel RAPL), CPU/DRAM load, temperatures, GPU state, battery health, disk SMART data, network throughput and disk I/O, keeps a 7-day history in SQLite, rolls it up into daily kWh, prices it with a configurable tariff (Vietnamese EVN 6-tier or a fixed rate), raises threshold alerts, and serves everything over a small JSON API with three front ends on top.
 
 It began as a monitor for one laptop-turned-NAS. Nothing in the source is tied to that machine any more: hosts, IP addresses, disks, mount points and service names are detected or configured.
+
+## What's new in v0.3.0
+
+- **Push alert webhooks.** Discord, Telegram, ntfy and generic JSON targets, with per-rule cooldown, recovery notices, SSRF and redirect blocking, secret masking in the UI/API, and `POST /api/alerts/test`.
+- **Optional Docker container monitoring.** Talks to `/var/run/docker.sock` (override with `G7_DOCKER_SOCKET`), lists containers with start/stop/restart and log tails, hides the panel when no socket is present, and refuses to stop its own container.
+- **Multi-currency and global electricity presets.** `VND`, `USD`, `EUR` and `GBP`, with Vietnam EVN 6-tier, rental fixed rate, US, EU, UK and custom presets.
+- **Per-core CPU bars and safe process `SIGTERM`.** Individual core utilisation is charted, and terminating a process returns `403` for PID 0/1, the monitor itself, kernel threads and critical daemons.
+- **TUI updates.** `K` cycles cores, `P` / `c` opens processes, `W` opens webhooks, `v` toggles the view.
 
 ## Why `g7-monitor`?
 
@@ -132,6 +143,31 @@ Power and thermal data never leave the machine: the API is a thin JSON layer ove
 - Rust 1.75+ (edition 2021) to build from source
 - Node.js 20+ and npm to build the web dashboard
 - Optional, for full telemetry: `smartmontools` (`smartctl`), `hdparm` (HDD park), an NVIDIA driver with `nvidia-smi`, and `systemd`
+
+### 1-line install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/NgDG24/g7-monitor/main/scripts/install.sh | sudo sh
+```
+
+The script installs the release binary, the `g7-tui` companion, the web bundle and the `systemd` unit, then enables and starts `g7-monitor.service`.
+
+### Docker / Docker Compose
+
+```sh
+docker run -d --name g7-monitor \
+  --privileged --network host \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v g7-monitor-data:/var/lib/g7-monitor \
+  ghcr.io/ngdg24/g7-monitor:latest
+```
+
+```sh
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d
+```
+
+Host telemetry needs host namespaces, so the container runs with `--network host` and `--privileged`; drop the `docker.sock` mount if you do not want container monitoring.
 
 ### Build from source
 
